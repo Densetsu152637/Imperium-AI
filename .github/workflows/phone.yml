@@ -25,23 +25,6 @@ on:
       - crates/imperium-core/tests/phone.rs
       - crates/imperium-protocol/src/methods/phone.rs
       - crates/imperium-cli/src/phone.rs
-  push:
-    branches: [experimental]
-    paths:
-      - .github/workflows/phone.yml
-      - apps/phone/**
-      - packages/client/**
-      - packages/ui/**
-      - packages/protocol/**
-      - crates/imperium-phone-link/**
-      - crates/imperium-phone-harness/**
-      - crates/imperium-core/src/phone.rs
-      - crates/imperium-core/src/phone.html
-      - crates/imperium-core/src/tls_listener.rs
-      - crates/imperium-core/src/state.rs
-      - crates/imperium-core/tests/phone.rs
-      - crates/imperium-protocol/src/methods/phone.rs
-      - crates/imperium-cli/src/phone.rs
   workflow_dispatch:
 
 permissions:

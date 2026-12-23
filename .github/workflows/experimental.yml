@@ -4,19 +4,11 @@ name: Experimental
 # version's pre-release once CI's jobs for that OS passed on the same commit, without waiting for
 # the other OSes (docs/11-ci-cd.md, "Release channels").
 #
-# It starts when CI has FINISHED a push to experimental (workflow_run), so nothing polls: the old
-# design built every commit in parallel with CI and held three runners for up to 170 minutes to wait
-# for the verdict, and most of those builds never published. Now one short job reads CI's verdict per
-# OS, only the OSes that passed are built, and a final report names, per OS, what CI, the build and
-# the publish did and fails the run when a build or a publish failed. The cost is that a build starts
-# when CI ends, about one build time (15 to 20 minutes) later than before.
-#
-# workflow_run runs the workflow file of the default branch (experimental), at the branch tip, so
-# every job here checks out CI's commit (`workflow_run.head_sha`) explicitly.
+# No CI runs on a push to experimental. The verdict per OS comes from the CI run of the release
+# pull request that brought the commit in (ci-os-status.sh says what counts); the run may still be
+# going, and is waited for. A direct push publishes nothing.
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [experimental]
   workflow_dispatch:
 
@@ -30,14 +22,8 @@ concurrency:
 
 jobs:
   prepare:
-    # Automatic runs follow a completed experimental push in this repository. Manual runs use the
-    # experimental branch tip and wait for that push's CI.
-    if: >-
-      ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/experimental')
-      || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push'
-      && github.event.workflow_run.head_branch == 'experimental'
-      && github.event.workflow_run.conclusion != 'cancelled'
-      && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    # A manual run uses the experimental branch tip.
+    if: github.ref == 'refs/heads/experimental'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -48,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           # The parent too: a commit that changed Markdown under docs/ only builds nothing.
           fetch-depth: 2
       # The publish scripts' matrix, CI verdict, feed merge and pruning, on fixtures; the version and
@@ -70,6 +56,7 @@ jobs:
     timeout-minutes: 170
     permissions:
       actions: read
+      pull-requests: read
       contents: read
     outputs:
       linux: ${{ steps.linux.outputs.passed }}
@@ -78,8 +65,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ needs.prepare.outputs.sha }}
-      CI_RUN_ID: ${{ github.event.workflow_run.id }}
-      CI_WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '2' || '60' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +78,57 @@ jobs:
       - id: macos
         if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' }}
         run: bash scripts/ci/ci-os-status.sh "$SHA" macos
+
+  # Per-OS stability tags, on the same proof as the publication. It asks for itself, so that macOS
+  # is judged while its builds are paused and a slow leg holds no build back.
+  stable-markers:
+    name: stable-markers
+    needs: prepare
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    continue-on-error: true
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - name: Read the verdict of each platform
+        id: verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          passed='' run_id=''
+          for os in linux windows macos; do
+            GITHUB_OUTPUT="$RUNNER_TEMP/ci-$os" bash scripts/ci/ci-os-status.sh "$SHA" "$os"
+            if grep -qx passed=true "$RUNNER_TEMP/ci-$os"; then passed="$passed $os"; fi
+            run_id="$(sed -n 's/^run_id=//p' "$RUNNER_TEMP/ci-$os")"
+          done
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - name: Move the markers of the platforms that passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          PASSED: ${{ steps.verdict.outputs.passed }}
+        run: bash scripts/ci/stable-markers.sh
+      # Which job of that run failed, on which OS: the run summary and an annotation per failure.
+      - name: Name the failed jobs
+        if: ${{ always() && steps.verdict.outputs.run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ steps.verdict.outputs.run_id }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SELF: stable-markers
+          WORKFLOW: CI
+        run: bash scripts/ci/failed-jobs.sh
 
   build-linux:
     needs: [prepare, ci-verdict]

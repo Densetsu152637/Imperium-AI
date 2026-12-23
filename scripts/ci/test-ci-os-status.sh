@@ -1,58 +1,100 @@
 #!/usr/bin/env bash
-# Exercise ci-os-status.sh against same-SHA workflow runs on different branches.
+# Exercise ci-os-status.sh: the merged release pull request whose CI run proves a published commit.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-export PATH="$work:$PATH"
-export GITHUB_REPOSITORY=owner/repo CI_WAIT_MINUTES=0 GITHUB_OUTPUT=/dev/stdout GITHUB_STEP_SUMMARY=/dev/null
-export CI_TEST_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-export CI_TEST_RUNS="$work/runs.json"
+export PATH="$work:$PATH" FIXTURES="$work"
+export GITHUB_REPOSITORY=owner/repo CI_WAIT_MINUTES=1 CI_POLL_SECONDS=0 PULL_RETRY_SECONDS=0
+export GITHUB_OUTPUT=/dev/stdout GITHUB_STEP_SUMMARY=/dev/null
+sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 cat > "$work/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$1" == api ]] || exit 2
 shift
-if [[ "$1" == --paginate ]]; then shift; fi
+filter=''
+if [[ "$1" == --paginate ]]; then shift; filter="$3"; fi
 case "$1" in
-  "repos/owner/repo/actions/workflows/ci.yml/runs?branch=experimental&head_sha=$CI_TEST_SHA&event=push&per_page=20")
-    cat "$CI_TEST_RUNS" ;;
-  "repos/owner/repo/actions/runs/"*/jobs*)
-    conclusion=success
-    if [[ "$1" == */41/jobs* ]]; then conclusion=failure; fi
-    jq -cn --arg c "$conclusion" '{name: "rust (ubuntu-22.04)", status: "completed", conclusion: $c}' ;;
-  "repos/owner/repo/actions/runs/"*)
-    jq --arg id "${1##*/}" '.workflow_runs[] | select((.id | tostring) == $id)' "$CI_TEST_RUNS" ;;
+  repos/owner/repo/commits/*/pulls*) cat "$FIXTURES/merged.json" ;;
+  repos/owner/repo/git/commits/*) jq --arg s "${1##*/}" '{tree: {sha: .[$s]}}' "$FIXTURES/trees.json" ;;
+  repos/owner/repo/pulls\?*) cat "$FIXTURES/heads.json" ;;
+  repos/owner/repo/actions/workflows/ci.yml/runs\?head_sha=*\&event=pull_request*) cat "$FIXTURES/runs.json" ;;
+  repos/owner/repo/actions/runs/*/jobs*)
+    id="${1%/jobs*}" id="${1#*/runs/}"
+    file="$FIXTURES/jobs-${id%%/*}.json"
+    jq -c "$filter" "$file"
+    # A run still going finishes before the next poll.
+    if [ -f "$file.next" ]; then
+      mv "$file.next" "$file"
+      jq '.workflow_runs[].status = "completed"' "$FIXTURES/runs.json" > "$FIXTURES/t" && mv "$FIXTURES/t" "$FIXTURES/runs.json"
+    fi ;;
   *) exit 2 ;;
 esac
 STUB
 chmod +x "$work/gh"
 
-jq -n --arg sha "$CI_TEST_SHA" '
-  def run($id; $branch; $event):
-    {id: $id, head_branch: $branch, event: $event, head_sha: $sha, status: "completed",
-     path: ".github/workflows/ci.yml", head_repository: {full_name: "owner/repo"}};
-  {workflow_runs: [run(41; "experimental"; "push"), run(42; "experimental"; "push"),
-    run(43; "train/release/fixture"; "push"), run(44; "experimental"; "pull_request"),
-    (run(45; "experimental"; "push") | .head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")] }
-' > "$CI_TEST_RUNS"
-
-expect() {
-  local what="$1" want="$2" got
-  got="$(CI_RUN_ID="$3" bash scripts/ci/ci-os-status.sh "$CI_TEST_SHA" linux | sed -n 's/^passed=//p')"
-  if [[ "$got" != "$want" ]]; then
-    printf 'FAIL %s: expected %s, got %s\n' "$what" "$want" "$got" >&2
-    exit 1
-  fi
+jobs() { # jobs <linux conclusion> <windows conclusion>; `running` is not finished
+  jq -n --arg l "$1" --arg w "$2" '
+    def job($n; $c): if $c == "running" then {name: $n, status: "in_progress", conclusion: null}
+      else {name: $n, status: "completed", conclusion: $c} end;
+    {jobs: [job("detect"; "success"), job("rust (ubuntu-22.04)"; $l), job("rust (windows-latest)"; $w)]}'
 }
-expect "manual picks newest matching experimental push" true ""
-expect "automatic uses its exact older experimental push" false 41
-expect "automatic uses its exact green experimental push" true 42
-expect "same-SHA staging push supplies no verdict" false 43
-expect "same-SHA pull request supplies no verdict" false 44
-expect "another SHA supplies no verdict" false 45
-# The only experimental push left is red. Same-SHA PR and staging runs still have green jobs.
-jq 'del(.workflow_runs[] | select(.id == 42))' "$CI_TEST_RUNS" > "$work/manual.json"
-mv "$work/manual.json" "$CI_TEST_RUNS"
-expect "manual cannot use same-SHA PR or staging success" false ""
+
+reset() {
+  jq -n --arg sha "$sha" --arg head "$head" '[{number: 7, merged_at: "2026-01-01T00:00:00Z",
+    merge_commit_sha: $sha, base: {ref: "experimental", repo: {full_name: "owner/repo"}},
+    head: {ref: "release/1.2.3", sha: $head, repo: {full_name: "owner/repo"}}}]' > "$work/merged.json"
+  cp "$work/merged.json" "$work/heads.json"
+  jq -n --arg sha "$sha" --arg head "$head" '{($sha): "t1", ($head): "t1"}' > "$work/trees.json"
+  jq -n --arg head "$head" '{workflow_runs: [{id: 41, head_branch: "release/1.2.3",
+    event: "pull_request", head_sha: $head, status: "completed", html_url: "u",
+    path: ".github/workflows/ci.yml", head_repository: {full_name: "owner/repo"}}]}' > "$work/runs.json"
+  jobs success success > "$work/jobs-41.json"
+}
+
+change() { jq "$2" "$work/$1" > "$work/t" && mv "$work/t" "$work/$1"; }
+
+expect() { # expect <what> <linux> <windows>
+  local what="$1" os want got
+  for os in linux windows; do
+    [ "$os" = linux ] && want="$2" || want="$3"
+    cp "$work/jobs-41.json" "$work/keep"
+    [ ! -f "$work/jobs-41.json.next" ] || cp "$work/jobs-41.json.next" "$work/keep.next"
+    cp "$work/runs.json" "$work/keep.runs"
+    got="$(bash scripts/ci/ci-os-status.sh "$sha" "$os" | sed -n 's/^passed=//p')"
+    cp "$work/keep" "$work/jobs-41.json"
+    cp "$work/keep.runs" "$work/runs.json"
+    [ ! -f "$work/keep.next" ] || mv "$work/keep.next" "$work/jobs-41.json.next"
+    if [[ "$got" != "$want" ]]; then
+      printf 'FAIL %s (%s): expected %s, got %s\n' "$what" "$os" "$want" "$got" >&2
+      exit 1
+    fi
+  done
+  rm -f "$work/jobs-41.json.next"
+}
+
+reset; expect "green release pull request" true true
+reset; change merged.json '[]'; expect "direct push" false false
+reset; change merged.json '.[0].head.repo.full_name = "other/repo"'; expect "fork" false false
+reset; change merged.json '.[0].head.ref = "fix/x"'; expect "not a release branch" false false
+reset; change merged.json '. + .'; expect "two merged pull requests" false false
+reset; change trees.json ".[\"$head\"] = \"t2\""; expect "different tree" false false
+reset; change heads.json '. + [.[0] | .base.ref = "release/9"]'; expect "head shared with another base" false false
+reset; change runs.json '.workflow_runs = []'; expect "no run" false false
+reset; change runs.json '.workflow_runs[0].event = "push"'; expect "a push run proves nothing" false false
+reset; jobs success failure > "$work/jobs-41.json"; expect "red on one OS" true false
+reset; change runs.json '.workflow_runs[0].status = "in_progress"'
+jobs running running > "$work/jobs-41.json"; jobs success success > "$work/jobs-41.json.next"
+expect "run still going, then green" true true
+reset; change runs.json '.workflow_runs[0].run_attempt = 2'; expect "repeated attempt" true true
+reset; change runs.json '.workflow_runs += [.workflow_runs[0] | .id = 42]'
+jobs failure failure > "$work/jobs-42.json"; expect "the latest run decides" false false
+reset
+change merged.json '.[0].base.ref = "main" | .[0].head.ref = "experimental"'
+cp "$work/merged.json" "$work/heads.json"
+change runs.json '.workflow_runs[0].head_branch = "experimental"'
+RELEASE_BASE=main expect "promotion into main" true true
+expect "a promotion into main is no experimental proof" false false

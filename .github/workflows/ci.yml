@@ -8,8 +8,12 @@ on:
     # its new base. Title and body edits re-run it too: a job-level `if` that skipped them would post
     # skipped gate checks, and GitHub counts a skipped required check as passed.
     types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+  # No CI on pushes to experimental or main: releases are proved by the release pull request's run.
   push:
-    branches: [main, experimental, 'train/**']
+    branches: ['train/**']
+  # Nightly on the default branch: saves the Rust caches pull requests restore.
+  schedule:
+    - cron: '41 2 * * *'
   merge_group:
 
 permissions:
@@ -874,39 +878,3 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           GATE_STATUS: ${{ job.status }}
         run: bash scripts/ci/gate-report.sh
-
-  # Update per-OS stability tags after experimental pushes.
-  stable-markers:
-    name: stable-markers
-    needs: [gate]
-    if: ${{ always() && github.event_name == 'push' && github.event.ref == 'refs/heads/experimental' && !github.event.deleted && !github.event.repository.fork }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    continue-on-error: true
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Move the markers of the platforms that passed
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          SHA: ${{ github.sha }}
-          SELF: stable-markers
-        run: bash scripts/ci/stable-markers.sh
-      # Which job of this push run failed, on which OS and commit: the run summary and an error
-      # annotation per failure, for the post-merge catch (docs/11-ci-cd.md, "Post-merge checks").
-      - name: Name the failed jobs
-        if: ${{ always() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          SHA: ${{ github.sha }}
-          SELF: stable-markers
-          WORKFLOW: CI
-        run: bash scripts/ci/failed-jobs.sh
