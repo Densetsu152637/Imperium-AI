@@ -109,6 +109,12 @@ pub struct McpServerSettings {
     /// servers never get it, and the connector forms leave it as it is.
     #[serde(default)]
     pub sampling: bool,
+    /// Tools that only read, by MCP tool name: a Ratio harness may stop a call to one at once, and
+    /// call it from a frame with fewer tools than the session. It skips no question (`allow`
+    /// does). Set in the user's own config only: a server's or a repository's claim never counts,
+    /// and the connector forms leave it as it is.
+    #[serde(default)]
+    pub read_only_tools: Vec<String>,
     /// The connector catalogue entry it was added from, if any.
     #[serde(default)]
     pub catalog: Option<String>,
@@ -128,6 +134,7 @@ impl Default for McpServerSettings {
             enabled: true,
             timeout_s: None,
             sampling: false,
+            read_only_tools: Vec::new(),
             catalog: None,
         }
     }

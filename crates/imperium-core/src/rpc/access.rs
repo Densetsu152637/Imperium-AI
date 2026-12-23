@@ -463,7 +463,8 @@ impl Connection {
                 }
                 crate::peer::Refused::NotAPerson => format!(
                     "only a process of your own may {what}, not one an agent ran (a command, a \
-                     hook, an MCP server) or one over SSH: {USE_YOUR_OWN}"
+                     hook, an MCP server), one over SSH, or one whose parent processes cannot be \
+                     followed to the top: {USE_YOUR_OWN}"
                 ),
             })
         })

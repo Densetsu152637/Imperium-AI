@@ -73,6 +73,16 @@ impl LocalModels for Supervisor {
         lock(&self.models).iter().any(|model| model.id == id)
     }
 
+    fn problem(&self, id: &str) -> Option<String> {
+        let model = self.model(id)?;
+        if let Some(problem) = model.info.load_problem {
+            return Some(problem);
+        }
+        self.backend(model.format)
+            .is_none()
+            .then(|| "has no local runtime available that can serve it".into())
+    }
+
     fn reasons(&self, id: &str) -> Option<bool> {
         let set = lock(&self.model_settings)
             .get(id)

@@ -1859,6 +1859,14 @@ shows only what the request offers. An answer that saves rules or switches the m
 once Imperium Core has taken it. On an older Imperium Core the card falls back to its one suggested
 rule and the session allowance. A session in no project (Unsorted) is not offered a rule.
 
+**A harness's own tools.** When the session's Ratio profile declares tools, its waiting cards (the
+transcript's and the Approvals panel's) say what each can do and the permission mode it runs under
+(`src/sessions/useToolEffects.ts`, from `harnesses.check`). A tool that lets a model or the program
+pick at run time is shown as able to run any tool the session allows. While the profile is being
+checked, or when it cannot be or has changed since the session started, the card says that is not known.
+A subagent can run a harness of its own, which is not read: its cards always say its tools are not known, whatever
+the session runs (`ApprovalInfo.agent_id` names the agent that asks).
+
 **Withdrawn approvals.** When the daemon takes a request back unanswered, the transcript card and the
 Approvals panel card lose their buttons and show the reason; the panel card can be dismissed.
 

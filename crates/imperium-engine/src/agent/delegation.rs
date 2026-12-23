@@ -302,27 +302,44 @@ impl Agent {
             )
         };
         let request = |named| request_by(named, deadline_s);
-        let mut routed = route_noted(
+        // A model somebody named (the call, else the agent file) is used as named or refused.
+        // Only the root delegates, so `self.model` is the session's current model.
+        let named_rule = crate::model::NamedRule {
+            catalog: &self.shared.catalog,
+            routing: &self.shared.routing,
+            session: &self.model,
+            local: self.shared.local.as_deref(),
+            users_choice: None,
+        };
+        let agent_name = named_def.as_ref().map_or("", |def| def.name.as_str());
+        let from_file = |why: crate::model::NamedUnavailable| {
+            format!("the agent {agent_name} asks for a model in its file: {why}")
+        };
+        // Only a model named in the call is exempt from the deadline. The agent file's model
+        // is routed to without the deadline, then warned about when it would miss it (below).
+        let mut routed = match (args.model.as_deref(), file_model) {
+            (None, Some(file)) => crate::model::NamedRule {
+                users_choice: Some(file),
+                ..named_rule
+            }
+            .route(request_by(Some(file), None))
+            .map_err(from_file)?,
+            (call, _) => named_rule
+                .route(request(call))
+                .map_err(|why| why.to_string())?,
+        };
+        // The file's model never overrides what the call or the user's routing rules require of
+        // the model: its tier, its location, and the capabilities the task needs (tools, vision,
+        // long context). The location in force is the call's, else a rule's. On a miss a named
+        // model is refused; `inherit` routes normally, never from a local model to a hosted one.
+        let confined = crate::model::effective_location(
             &self.shared.catalog,
             &self.shared.routing,
-            // Only the root delegates, so this is the session's current model.
-            &self.model,
-            // Only a model named in the call is exempt from the deadline. The agent file's model
-            // is the user's choice too, but a preference: it is routed to without the deadline,
-            // then warned about when it would miss it (below), and kept.
-            match (args.model.as_deref(), file_model) {
-                (None, Some(file)) => request_by(Some(file), None),
-                (call, _) => request(call),
-            },
-            self.shared.local.as_deref(),
+            request(None),
         );
-        // The file's model is a preference: it never overrides what the call or the user's
-        // routing rules require of the model: its tier, its location, and the capabilities the
-        // task needs (tools, vision, long context). The location in force is the call's, else a
-        // rule's. A miss is treated alike for `inherit` and a named model: route normally.
-        let confined = crate::model::effective_location(&self.shared.routing, request(None));
-        let location_ok =
-            |local: bool| confined.is_none_or(|wanted| (wanted == Location::Local) == local);
+        let location_ok = |model: &ResolvedModel| {
+            confined.is_none_or(|wanted| crate::model::is_in(&self.shared.catalog, model, wanted))
+        };
         // The tier is a floor only when the call (or a rule) sets one: the default is not a
         // requirement the file's model must meet, though rules written for it still match.
         let floor = if args.tier.is_some() {
@@ -357,13 +374,22 @@ impl Agent {
         };
         if let Some(def) = &named_def {
             if inherit_model {
-                let fits = location_ok(self.model.local)
+                let fits = location_ok(&self.model)
                     && self
                         .row_fits(&self.model.spec, request_by(None, None), floor)
                         .unwrap_or(true);
                 if fits {
                     routed.model = self.model.clone();
                     deadline_note(&routed.model.spec, &def.name, &mut file_notes);
+                } else if self.model.local && !routed.model.local {
+                    return Err(from_file(named_rule.refusal(
+                        &self.model.spec,
+                        "it is the session's local model, which the file inherits and which does \
+                         not meet what this task requires (its tier, location or capabilities); \
+                         a hosted model is not taken in its place unasked"
+                            .into(),
+                        request(None),
+                    )));
                 } else {
                     file_notes.push(format!(
                         "the agent {} inherits the session's model, which does not meet what \
@@ -383,7 +409,7 @@ impl Agent {
                     floor.max(alias),
                     self.shared.local.as_deref(),
                 );
-                if !tiered.fell_back && location_ok(tiered.model.local) {
+                if !tiered.fell_back && location_ok(&tiered.model) {
                     routed = tiered;
                 } else {
                     file_notes.push(format!(
@@ -394,47 +420,45 @@ impl Agent {
                     ));
                 }
             } else if let Some(wanted) = file_model {
-                // The file's model must be one routing found and can use now.
-                let found = self.shared.catalog.iter().any(|row| {
-                    (row.id == wanted || row.model.spec == wanted)
-                        && row.model.spec == routed.model.spec
-                });
-                if !found {
-                    file_notes.push(format!(
-                        "the agent {} asks for the model {wanted}, which is not available, so \
-                         the task was routed normally",
-                        def.name
-                    ));
-                    // That route ran without the deadline: run it again with the deadline.
-                    routed = route_noted(
-                        &self.shared.catalog,
-                        &self.shared.routing,
-                        &self.model,
-                        request(None),
-                        self.shared.local.as_deref(),
-                    );
-                } else if location_ok(routed.model.local)
+                if location_ok(&routed.model)
                     && self
                         .row_fits(&routed.model.spec, request_by(None, None), floor)
                         .unwrap_or(true)
                 {
                     deadline_note(&routed.model.spec, &def.name, &mut file_notes);
                 } else {
-                    file_notes.push(format!(
-                        "the agent {} asks for the model {wanted}, which does not meet what \
-                         this task requires (its tier, location or capabilities), so the task \
-                         was routed normally",
-                        def.name
+                    return Err(from_file(
+                        named_rule.refusal(
+                            wanted,
+                            "it does not meet what this task requires (its tier, location or \
+                             capabilities)"
+                                .into(),
+                            request(None),
+                        ),
                     ));
-                    routed = route_noted(
-                        &self.shared.catalog,
-                        &self.shared.routing,
-                        &self.model,
-                        request(None),
-                        self.shared.local.as_deref(),
-                    );
                 }
             }
+        }
+        // A task confined to a location never runs outside it: routing's last resort is the
+        // session's model, wherever that is.
+        if let Some(why) = named_rule.left_location(&routed, confined, request(None)) {
+            return Err(why.to_string());
+        }
+        // In a local session nothing hosted was open to routing. When the session's own model,
+        // its last resort, cannot take the task either, say so instead of running it there.
+        if routed.fell_back
+            && self.shared.local_session()
+            && self.row_fits(&routed.model.spec, request_by(None, None), floor) == Some(false)
+        {
+            return Err(named_rule
+                .refusal(
+                    &routed.model.spec,
+                    "no local model meets what this task requires (its tier, capabilities or \
+                     queue), and this session is local"
+                        .into(),
+                    request(None),
+                )
+                .to_string());
         }
         let mut route_notes = routed.notes;
         let model = routed.model;
@@ -448,6 +472,18 @@ impl Agent {
         {
             return Err(message);
         }
+        // Kept with the subagent: whether the user chose this model for this task, which is
+        // what lets it go on with it after the session turns local.
+        let file_choice = file_model.filter(|_| args.model.is_none());
+        let chosen = crate::model::chosen_by_user(
+            &self.shared.catalog,
+            &self.shared.routing,
+            &self.model,
+            request(None),
+            file_choice,
+            &model.spec,
+        )
+        .then(|| model.spec.clone());
         let task_id = self.shared.next_task_id();
         // A writer gets worktrees of its own, so writers running together never edit the same
         // files; a read-only subagent (and a writer outside a repository) shares this agent's
@@ -524,15 +560,7 @@ impl Agent {
         let retry = (!isolated && !writes && sub_harness.is_none()).then(|| Retry {
             tier,
             // Where the task was confined (the call's location, else a rule's) stays so.
-            location: crate::model::effective_location(
-                &self.shared.routing,
-                TaskRequest {
-                    tier,
-                    location,
-                    tags: &tags,
-                    ..TaskRequest::default()
-                },
-            ),
+            location,
             tags: tags.clone(),
             role: role.clone(),
             workspace: workspace.clone(),
@@ -540,6 +568,7 @@ impl Agent {
             single_call: args.single_call,
             deadline_s,
             named: named.clone(),
+            file_model: file_choice.map(str::to_string),
             labelled: self.labelled,
         });
         let mut agent = Agent::new_in(
@@ -558,6 +587,9 @@ impl Agent {
             // Kept with the subagent's record, so a resumed one is the same agent.
             self.shared.agents.set_named(&task_id, named.clone());
             agent = agent.with_named(named.clone());
+        }
+        if let Some(spec) = &chosen {
+            self.shared.agents.set_chosen(&task_id, spec);
         }
         if let Some(report) = report {
             // Kept with the subagent's record, as its named agent is.
@@ -801,8 +833,9 @@ impl Agent {
         alone.cpu_lane = false;
         // The rules match at the task's own tier (the default one included), and the row must
         // meet the floor: the call's tier, or the lowest, and a matching rule's.
-        let picked = crate::model::route_noted_floor(
-            &[alone],
+        // Only whether it fits: who may choose it is judged elsewhere.
+        let picked = crate::model::route_fits(
+            alone,
             &self.shared.routing,
             &self.model,
             request,
@@ -1029,22 +1062,30 @@ impl Agent {
                 args.artefact_id
             ));
         };
-        let model = route(
-            &self.shared.catalog,
-            &self.shared.routing,
+        let named_rule = crate::model::NamedRule {
+            catalog: &self.shared.catalog,
+            routing: &self.shared.routing,
             // Only the root delegates, so this is the session's current model.
-            &self.model,
-            TaskRequest {
-                named: None,
-                tier: Tier::default(),
-                location: None,
-                tags: &[],
-                session: Some(&self.shared.session_id),
-                needs_tools: false,
-                deadline_s: None,
-            },
-            self.shared.local.as_deref(),
-        );
+            session: &self.model,
+            local: self.shared.local.as_deref(),
+            users_choice: None,
+        };
+        let request = TaskRequest {
+            named: None,
+            tier: Tier::default(),
+            location: None,
+            tags: &[],
+            session: Some(&self.shared.session_id),
+            needs_tools: false,
+            deadline_s: None,
+        };
+        let routed = named_rule.route(request).map_err(|why| why.to_string())?;
+        let confined =
+            crate::model::effective_location(&self.shared.catalog, &self.shared.routing, request);
+        if let Some(why) = named_rule.left_location(&routed, confined, request) {
+            return Err(why.to_string());
+        }
+        let model = routed.model;
         self.refuse_hosted_if_labelled(&model)?;
         let window = self.known_window(&model);
         // A chunk must leave the chunk agent room for its brief and its answer.
@@ -1520,6 +1561,24 @@ impl Agent {
                 args.agent_id
             ));
         }
+        // Judged now: the session may have turned local since the subagent started.
+        if let Some(model) = self.shared.agents.model(&args.agent_id)
+            && self.shared.keeps_agent_off(&args.agent_id, &model.spec)
+        {
+            let id = &args.agent_id;
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "{id} is still running on the hosted model {}, though this session is local \
+                     now. Nothing new is sent to it; stopping the turn that awaits it stops it.",
+                    model.spec
+                ),
+            });
+            return Err(format!(
+                "{id} runs on the hosted model {}, and this session is local now, so the message \
+                 was not sent; it is still running, and your user was told",
+                model.spec
+            ));
+        }
         if let Some(refused) = steer_refusal(
             self.labelled,
             self.shared.agents.model(&args.agent_id).as_ref(),
@@ -1775,6 +1834,8 @@ pub(super) struct Retry {
     pub(super) deadline_s: Option<u32>,
     /// The agent file the task runs as, which the retry runs as too.
     pub(super) named: Option<crate::agents::NamedAgent>,
+    /// The model the agent file named, which is the user's choice for this task.
+    pub(super) file_model: Option<String>,
     /// The labels the task's conversation holds (its delegator's): a retry never goes to a
     /// hosted model while it holds any.
     pub(super) labelled: u32,
@@ -1934,10 +1995,19 @@ fn route_retry(
              holds labelled (secret) data, so it is not retried"
         ));
     }
-    // An unsure answer from a local model never sends the task off the machine.
-    if unsure && failed_local && !routed.model.local {
+    // Work that ran on a local model, failed or unsure, never leaves the machine unless the
+    // user's own `escalate` list names that hosted model for this attempt.
+    let listed =
+        crate::model::listed_escalation(&shared.routing, request, attempt).is_some_and(|wanted| {
+            shared
+                .catalog
+                .iter()
+                .any(|row| row.id == wanted && row.model.spec == spec)
+        });
+    if failed_local && !routed.model.local && !listed {
+        let how = if unsure { "was unsure" } else { "failed" };
         return Err(format!(
-            "{id} on {failed_spec} was unsure, but the stronger route {spec} is hosted, so it is not retried"
+            "{id} on {failed_spec} {how}, but the stronger route {spec} is hosted, so it is not retried (a rule's `escalate` list can name it)"
         ));
     }
     if let Some(gate) = &shared.budget_gate
@@ -1946,6 +2016,18 @@ fn route_retry(
         return Err(format!(
             "{id} on {failed_spec} needs a stronger route but was not retried on {spec}: {message}"
         ));
+    }
+    // The record follows the attempt: whether the user chose its model for this task.
+    let listed_spec = crate::model::listed_escalation(&shared.routing, request, attempt);
+    if crate::model::chosen_by_user(
+        &shared.catalog,
+        &shared.routing,
+        session_model,
+        request,
+        listed_spec.or(retry.file_model.as_deref()),
+        &routed.model.spec,
+    ) {
+        shared.agents.set_chosen(id, &routed.model.spec);
     }
     Ok((routed, labelled))
 }
@@ -2061,12 +2143,9 @@ pub(super) async fn run_escalating(
     let id = agent.id.clone();
     // What routing falls back to when nothing fits. It is an escalation target only when it is
     // also a real table row; the fallback itself is never accepted as a route.
-    let session_model = shared
-        .agents
-        .model(ROOT_AGENT)
-        .unwrap_or_else(|| agent.model.clone());
     let mut failed_spec = agent.model.spec.clone();
     let mut failed_local = agent.model.local;
+    let own_model = agent.model.clone();
     // Only a native subagent is continued here: a harness one needs its frame.
     let native = agent.ratio.is_none();
     let mut report = run_subagent(agent, brief.clone(), Some(spawned), false).await;
@@ -2092,6 +2171,11 @@ pub(super) async fn run_escalating(
         let notice = |message: String| {
             shared.emitter.emit(&id, SessionEvent::Notice { message });
         };
+        // Read at each retry: the session may have been switched while the subagent ran.
+        let session_model = shared
+            .agents
+            .model(ROOT_AGENT)
+            .unwrap_or_else(|| own_model.clone());
         let (routed, labelled) = match route_retry(
             &shared,
             &id,
@@ -2527,6 +2611,42 @@ pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<()
     Ok(())
 }
 
+impl Shared {
+    /// Whether the session's own model is local: its work then stays on this machine until the
+    /// user switches it, or chooses a hosted model themselves.
+    pub(crate) fn local_session(&self) -> bool {
+        self.agents
+            .model(ROOT_AGENT)
+            .is_some_and(|model| crate::model::is_in(&self.catalog, &model, Location::Local))
+    }
+
+    /// Whether a local session keeps work off `model` (a table id or spec): it is hosted. A
+    /// choice of the user counts only for the task it was written for, so nothing that starts
+    /// no task of theirs asks for an exception; a subagent's own is in its record
+    /// ([`Shared::keeps_agent_off`]).
+    pub(crate) fn keeps_off(&self, model: &str) -> bool {
+        if !self.local_session() {
+            return false;
+        }
+        match self
+            .catalog
+            .iter()
+            .find(|row| row.id == model || row.model.spec == model)
+        {
+            Some(row) => row.location == Location::Cloud,
+            // Not a row of the table: local only when its endpoint is this machine's.
+            None => !model
+                .split_once(':')
+                .is_some_and(|(endpoint, _)| imperium_config::is_local_endpoint(endpoint)),
+        }
+    }
+
+    /// Whether nothing new may go to subagent `id`, which runs on `model`, as of now.
+    pub(crate) fn keeps_agent_off(&self, id: &str, model: &str) -> bool {
+        self.keeps_off(model) && !self.agents.chose(id, model)
+    }
+}
+
 /// Resumes a finished subagent with `text` as a new turn after its kept conversation, on the
 /// model it last ran on (found by spec after a restart; the session's model when it is gone).
 /// A harness subagent's run is charged to `frame`, the harness frame of the call resuming it
@@ -2611,6 +2731,16 @@ pub(crate) fn resume_subagent_as(
         return Err(format!(
             "{agent_id} ran the Ratio harness {harness}, which is not kept across a restart, so \
              it cannot be resumed; start a new subagent instead"
+        ));
+    }
+    // A subagent on a hosted model is not continued once the session is local, unless the
+    // user chose that model for its task.
+    if shared.keeps_agent_off(agent_id, &model.spec) {
+        shared.agents.release(agent_id, before.status);
+        return Err(format!(
+            "{agent_id} ran on the hosted model {}, and this session is local now, so it is not \
+             continued: start a new subagent, or ask the user to switch the session's model",
+            model.spec
         ));
     }
     let spec = model.spec.clone();

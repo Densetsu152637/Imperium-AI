@@ -22,8 +22,8 @@ configured_folders: Array<string>,
  */
 default_model: string | null, 
 /**
- * Why `models.default` was cleared, or should be changed: the installed llama.cpp cannot run
- * the model it named. Absent once another default is chosen.
+ * Why `models.default` is skipped: the installed llama.cpp cannot run the model it names. The
+ * setting is kept; absent once the model can run or another default is chosen.
  */
 default_notice?: string, models: Array<LocalModelRow>, 
 /**

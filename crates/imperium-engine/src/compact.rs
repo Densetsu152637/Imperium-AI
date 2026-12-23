@@ -385,9 +385,12 @@ pub(crate) fn pinned_context_without(
                         CONTEXT_LOAD => Source::References,
                         _ => Source::Skill,
                     });
+                // Only a skill answers that it is loaded already; a reference's own text may
+                // say those words.
                 if let Some(source) = source
                     && !content.starts_with("error")
-                    && !content.contains("skill is already loaded")
+                    && !(matches!(source, Source::Skill)
+                        && content.contains("skill is already loaded"))
                 {
                     keep(content, source);
                 }
@@ -1284,6 +1287,24 @@ mod tests {
         assert!(worth_compacting(3_000, 10_000));
         assert!(!worth_compacting(8_000, 10_000));
         assert!(!worth_compacting(9_500, 10_000));
+    }
+
+    #[test]
+    fn a_reference_that_speaks_of_a_loaded_skill_is_carried_all_the_same() {
+        let text = "<loaded reference=\"a.md\">\nSay when a skill is already loaded.\n</loaded>\n";
+        let messages = vec![
+            ChatMessage::System {
+                content: "sys".into(),
+            },
+            user("task"),
+            calling_tool("a", "context_load"),
+            tool_result("a", text),
+            reply("done"),
+        ];
+        let pinned = pinned_context(&messages, &HashMap::new(), messages.len());
+        assert_eq!(kept::held_references(&pinned), ["a.md"]);
+        assert!(kept::holds_any(text, &["a.md".to_string()]));
+        assert!(!kept::holds_any(text, &["b.md".to_string()]));
     }
 
     #[test]

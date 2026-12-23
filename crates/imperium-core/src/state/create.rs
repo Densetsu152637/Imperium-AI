@@ -424,7 +424,9 @@ impl DaemonState {
                         tool,
                         summary,
                         ..
-                    } => self.bridge_permission(session, request_id, &tool, summary),
+                    } => {
+                        self.bridge_permission(session, &event.agent_id, request_id, &tool, summary)
+                    }
                     SessionEvent::QuestionsAsked {
                         request_id,
                         questions,
@@ -485,13 +487,15 @@ impl DaemonState {
         }
     }
 
-    /// Answers a session's permission request through the approval queue. A request declined there
+    /// Answers a session's permission request, which its agent `agent_id` waits on, through the
+    /// approval queue. A request declined there
     /// is denied with a comment: nobody is watching the session to say what to do instead, so its
     /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
     /// or deleted meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
+        agent_id: &str,
         request_id: u64,
         tool: &str,
         summary: String,
@@ -523,6 +527,7 @@ impl DaemonState {
             self,
             "tool",
             session.id(),
+            agent_id,
             format!("{tool} in session {}: {summary}", session.id()),
         );
         drop(live);
@@ -837,6 +842,18 @@ impl DaemonState {
             }
             Ok(model) => Some(model),
             Err(ModelError::NoDefault) if options.may_wait_for_model => None,
+            // The same wait, and the user is told why once for each model.
+            Err(error @ ModelError::UnsupportedDefault(..)) if options.may_wait_for_model => {
+                if let ModelError::UnsupportedDefault(spec, problem) = &error
+                    && self.local_runtime().is_some_and(|local| local.tell(spec))
+                {
+                    notices.push(format!(
+                        "Your default model {spec} cannot run: it {problem}. Your setting is kept. \
+                         This session has no model until you pick one."
+                    ));
+                }
+                None
+            }
             // No model named and the default is off: the session waits for a model as it does
             // with no default.
             Err(ModelError::Disabled(_)) if model.is_none() && options.may_wait_for_model => None,
@@ -1331,7 +1348,26 @@ impl DaemonState {
                 clients: eval
                     .as_ref()
                     .map_or_else(ChatClients::default, |eval| eval.clients()),
-                routing: settings.routing.clone(),
+                routing: {
+                    let mut routing = settings.routing.clone();
+                    // As a spec, a local `knowledge_model` reads as local even while its row
+                    // cannot be used.
+                    routing.knowledge_model = settings
+                        .models
+                        .spec_of(&routing.knowledge_model)
+                        .to_string();
+                    for rule in &mut routing.rules {
+                        let local = |id: &String| {
+                            settings.models.catalog.iter().any(|entry| {
+                                &entry.id == id
+                                    && entry.location == imperium_config::Location::Local
+                            })
+                        };
+                        rule.local_only =
+                            !rule.use_models.is_empty() && rule.use_models.iter().all(local);
+                    }
+                    routing
+                },
                 local: self.local.get().filter(|_| eval.is_none()).map(|local| {
                     let supervisor: Arc<dyn LocalModels> = local.supervisor.clone();
                     supervisor
@@ -1684,7 +1720,8 @@ impl DaemonState {
             };
             match resolved {
                 Ok(_) => {}
-                Err(ModelError::NoDefault) if options.may_wait_for_model => {}
+                Err(ModelError::NoDefault | ModelError::UnsupportedDefault(..))
+                    if options.may_wait_for_model => {}
                 Err(ModelError::Disabled(_)) if model.is_none() && options.may_wait_for_model => {}
                 Err(error) => return Err(error.into()),
             }

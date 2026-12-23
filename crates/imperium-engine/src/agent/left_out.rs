@@ -18,10 +18,21 @@ pub(crate) struct GateRecord {
 }
 
 impl Agent {
+    /// The references whose text the conversation holds now: what [`Self::give_up`] compares
+    /// with once a compaction has rebuilt it.
+    pub(super) fn references_in_view(&self) -> Vec<String> {
+        let pinned = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
+        kept::held_references(&pinned)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
     /// After a compaction that left loaded reference text out: what it was may be loaded again,
     /// and a notice says so. A reference that is no longer in the conversation does not count as
-    /// loaded, so the workflow gate asks again for a required one.
-    pub(super) fn give_up(&mut self, references: &kept::References) {
+    /// loaded, so the workflow gate asks again for a required one. `before` is what the
+    /// conversation held until then: whatever of it is gone is reported, however it left.
+    pub(super) fn give_up(&mut self, references: &kept::References, before: &[String]) {
         // The list of the other rules went with the messages, or may have.
         self.catalogue_given.store(false, Ordering::SeqCst);
         if references.dropped_skill {
@@ -39,12 +50,12 @@ impl Agent {
         // One loaded again since may still be among the kept messages.
         let pinned = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
         let held = kept::held_references(&pinned);
-        let gone: Vec<String> = references
-            .dropped_references
-            .iter()
-            .filter(|name| !held.contains(&name.as_str()))
-            .cloned()
-            .collect();
+        let mut gone: Vec<String> = Vec::new();
+        for name in references.dropped_references.iter().chain(before) {
+            if !held.contains(&name.as_str()) && !gone.contains(name) {
+                gone.push(name.clone());
+            }
+        }
         self.demand_again(&gone);
         if !references.dropped.is_empty() {
             self.emit(SessionEvent::Notice {

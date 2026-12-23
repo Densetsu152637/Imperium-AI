@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { defaultBlocked, flaggedClassifier, makeDefault, type Call, type FlaggedClassifier } from "../src/models/local/overview.ts";
 
+const { sessionDefault } = await import("../src/models/localModels.ts");
 const { MakeDefault, DefaultBlockedRow } = await import("../src/models/local/MakeDefault.tsx");
 
 const FLAG = 'the file name says "abliterated"';
@@ -125,4 +126,22 @@ test("the action is a named button that stays focusable while disabled", () => {
   assert.doesNotMatch(off, / disabled=/, "a disabled button leaves the Tab order");
   assert.match(off, /aria-describedby="why"/);
   assert.match(off, /<span id="why" class="visually-hidden">Off: switched off<\/span>/);
+});
+
+test("a default llama.cpp cannot run stays marked as default, with the reason, and is not preselected", () => {
+  const problem = "needs llama.cpp b12969";
+  const markup = renderToStaticMarkup(
+    createElement(MakeDefault, { isDefault: true, name: "tiny", reason: problem, reasonId: "why", ownReason: false, onMake: () => {} }),
+  );
+  assert.match(markup, /Default/);
+  assert.doesNotMatch(markup, /<button/);
+  // The row keeps its default badge and says the problem under it.
+  const overview = readFileSync(new URL("../src/models/local/LocalOverview.tsx", import.meta.url), "utf8");
+  assert.match(overview, /\{isDefault && <Badge tone="ok">default<\/Badge>\}/);
+  assert.match(overview, /const blockedRow = row\.problem \?\?/);
+
+  const listing = (notice?: string) => ({ default_model: SPEC, default_notice: notice }) as never;
+  assert.equal(sessionDefault(listing("it cannot run")), null);
+  assert.equal(sessionDefault(listing()), SPEC);
+  assert.equal(sessionDefault(null), undefined);
 });

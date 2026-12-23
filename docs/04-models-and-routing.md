@@ -331,8 +331,12 @@ desktop shows a card ([07](07-desktop-ui.md)); `imperium chat` prints the sugges
 
 Before a GGUF model loads, Imperium compares its pre-tokenizer (`tokenizer.ggml.pre`) and
 architecture with the installed llama.cpp build. A model that needs a newer build is listed with
-that build and `imperium runtime update`, is off, and cannot be the default; if it was the default,
-`models.default` is cleared and the model list says why. The tables are in
+that build and `imperium runtime update`, is off, and cannot be made the default. If it already is,
+`models.default` stays as you set it and is skipped as an unset default is: a session that names no
+model waits for one (or is refused, if it cannot wait) with the reason, and no other model, local or
+cloud, takes its place. The model list marks it as the default and says why; a session is told once
+per daemon start and model. It is used again as soon as llama.cpp can run it. A model you name for a
+session is not replaced. The tables are in
 `crates/imperium-local/src/preflight.rs`: add a row when llama.cpp learns a type after the pinned
 release. A type that is not listed is tried, and a refusal by the server gives the model the same
 problem until the runtime changes. `imperium runtime status` lists the models the build is too old
@@ -1942,9 +1946,44 @@ location = "local"                    # optional restriction
 use = ["qwen-local"]                  # optional ids, tried in order
 ```
 
+**A local session stays local.** While the session's own model is local, a task goes to a
+hosted model only when you chose it for that task: the matching rule names it in `use` (or says
+`location = "cloud"`), `knowledge_model` names it for a knowledge task, an `escalate` list names
+it for a retry, `attachments.describe_with` or `permissions.auto.model` names it, or the agent
+file the task runs as does. A rule for other tasks opens nothing. What the delegating agent asks
+for (`model`, `location`, `tier`), `prefer`, the ranking and the built-in rules never do. When no
+local model can take the task, it is refused with the reason.
+
+A session started with `start_session` takes the starting session's model unless it names one, and
+fails to start when that model cannot run; a hosted `model` is refused from a local session. A
+session an agent starts on an initiative turn runs on the model you gave that agent, if any.
+
+Switching the session to a hosted model makes it a hosted session, and switching back makes it
+local again: a subagent or knowledge agent on a hosted model that you did not choose for its task
+is not continued or asked, one still running is named in a notice and sent nothing more, and a
+retry counts the session as it is then. A conversation that has to be compacted for the local
+window is summarised by the local model, never by the hosted one. A Ratio harness alias of a
+hosted row is not used in a local session: the call then asks the session's own endpoint for a
+model of that name, and fails. Imperium knows a model is local by its endpoint or its table row:
+an Ollama or other server under `[endpoints]` with no `[[models.catalog]]` row marked
+`location = "local"` counts as hosted, so a session on it gets none of this. Imperium does not
+know who wrote an agent file, so one an agent wrote counts as yours.
+
+**In a hosted session**, a task without a model, a rule or a location may run on any model
+routing picks, and `prefer = "local"` is a preference, not a limit. A task is confined to local
+models by `location: local` in the call, a matching rule with `location = "local"` or whose
+`use` list names only local models, or, for a knowledge task no user rule matches, a local
+`knowledge_model`. A confined task is refused rather than run elsewhere. The first matching
+rule's unavailable `use` models are named in a notice when routing goes on to another model. On
+an initiative turn the daemon chooses the model of a started session; the answer says that the
+named one was ignored and which runs.
+
 A subagent's model is chosen as follows:
 
-1. A model the agent named (`spawn_agent`'s `model`, by id or spec), if it is in the table, or
+1. A model the agent named (`spawn_agent`'s `model`, by id or spec, also from a Ratio
+   program). A named model is never replaced: when it cannot take the task, no subagent starts
+   and the agent is told the model, the reason and which models are available, and the steps
+   below are not tried. It can be named if it is in the table, or
    a local model found in the model folders that the table does not name and the user did not
    hide (by its spec, `llamacpp:<id>`; see [model awareness](#model-awareness-and-model-cards-implemented)).
    Such a local model is reached by name only, never by the ranking below.
@@ -2178,7 +2217,8 @@ permissions as before.
   never the session's model that routing falls back to when nothing fits (a real row that
   happens to be the session's model does qualify), never a row outside the task's location (the
   call's, or a rule's), never one below the requested tier; at the top tier, or with no such row, the failure is reported. An
-  unsure (not failed) local model is never retried on a hosted one, so a task kept on the
+  local model, unsure or failed, is never retried on a hosted one unless the rule's `escalate`
+  list names that hosted model for that attempt, so a task kept on the
   machine stays there. A model whose budget blocks is not tried; a budget that is waiting for
   your approval at the model that just ran stops the escalation instead of asking again, and
   a budget that asks at the stronger model asks you at its first call, as for any subagent.

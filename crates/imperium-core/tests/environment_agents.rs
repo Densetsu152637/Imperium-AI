@@ -1558,3 +1558,30 @@ async fn an_agent_with_an_unavailable_model_does_not_start_and_says_which() {
     assert_eq!(again["session_id"], session_id.as_str());
     on_model(&state, &session_id, "fake:m").await;
 }
+
+#[tokio::test]
+async fn a_session_an_agent_starts_takes_its_model_not_the_default() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let state = daemon(home.path(), &fake_model(Arc::clone(&log)).await);
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner", "model": "fake:other"}),
+    );
+    let session_id = agent["session_id"].as_str().unwrap().to_string();
+    say(&state, &session_id, "please start a session now").await;
+    // The started session is an ordinary one, so `model_asked` does not see it.
+    tools_offered_after(&log, "slow job now").await;
+    let bodies = log.lock().unwrap().clone();
+    let asked = bodies.iter().find(|body| {
+        body["messages"].as_array().is_some_and(|messages| {
+            let last = messages.iter().rfind(|m| m["role"] == "user");
+            last.is_some_and(|m| m["content"] == "slow job now")
+        })
+    });
+    assert_eq!(asked.expect("its request")["model"], "other");
+}

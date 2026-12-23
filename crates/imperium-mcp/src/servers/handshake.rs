@@ -41,6 +41,7 @@ async fn list_tools(client: &Client, spec: &ServerSpec) -> Result<Vec<McpTool>, 
                     .allow
                     .iter()
                     .any(|allowed| allowed == "*" || allowed == name),
+                read_only: spec.read_only.iter().any(|marked| marked == name),
                 kind: ToolKind::Remote,
             });
         }
@@ -90,6 +91,7 @@ fn add_extra_tools(tools: &mut Vec<McpTool>, capabilities: &Value, spec: &Server
                     .allow
                     .iter()
                     .any(|allowed| allowed == "*" || allowed == name),
+                read_only: spec.read_only.iter().any(|marked| marked == name),
                 kind,
             });
         }

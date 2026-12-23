@@ -763,6 +763,14 @@ pub(crate) fn held_references(pinned: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Whether `result`, as `context_load` returned it, holds any of the `references`.
+pub(crate) fn holds_any(result: &str, references: &[String]) -> bool {
+    pieces(result)
+        .into_iter()
+        .filter_map(reference)
+        .any(|name| references.iter().any(|wanted| wanted == name))
+}
+
 /// The tokens the `required` references take in `pinned`.
 pub(crate) fn required_tokens(pinned: &str, required: &[String]) -> u64 {
     items(pinned)

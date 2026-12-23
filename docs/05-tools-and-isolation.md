@@ -958,6 +958,11 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/Notes"]
 trusted_projects = ["D:/Git Repositories/Imperium-AI"]
 ```
 
+**`read_only_tools`.** `[mcp.servers.<name>] read_only_tools = ["lookup"]` in your own
+configuration names the server's tools that only read. A Ratio profile can stop a call to one at
+once and call it from a frame with fewer tools than the session. It skips no question (`allow`
+does). In a project's file it is ignored.
+
 **Imperium as an MCP server (implemented, session level).** `imperium mcp-serve` is an MCP
 server on stdio that lets an external agent such as Claude Code start sessions, follow them,
 read their tool logs and answer their permission requests through the daemon, with everything
@@ -1030,7 +1035,11 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
 
-**Telling an agent's command from yours (Windows).** Every command, hook and MCP server the daemon runs for an agent starts in a Windows Job Object the daemon owns. Its children join it and cannot break away from it, and it ends with the daemon. `imperium` checks that job when it must know who is calling: a process in the job is an agent's. A process outside it counts as yours only when every running daemon has its job and its parents lead back to Windows Explorer or the top of the process tree, with no agent, daemon or Windows service among them. Otherwise `imperium` cannot tell and refuses. With no daemon running it cannot tell either, so `imperium config set` still asks you to start the daemon first. If the daemon cannot make its job, it does not run agents' commands. This check is a guard, not a boundary: a command that sets out to can still start a program outside the job, by asking Windows Explorer to start it or by naming one of your own programs as its parent, and `imperium` can then take that program for yours.
+**Telling an agent's command from yours (Windows).** Every command, hook and MCP server the daemon runs for an agent starts in a Windows Job Object the daemon owns. Its children join it and cannot break away from it, and it ends with the daemon. `imperium` checks that job when it must know who is calling: a process in the job is an agent's. A process outside it counts as yours only when every running daemon has its job and its parents lead back to Windows Explorer or the top of the process tree, with no agent, daemon or Windows service among them. Otherwise `imperium` cannot tell. While a daemon runs, a command that is yours alone (installing, updating, choosing or removing a model runtime or local search, approving an ncm build) is then refused: run it from a normal terminal window, or use the app. With no daemon running those commands go on and the caller is recorded as unknown, so an offline machine is never locked. `imperium config set` of a setting that is yours alone is judged the same way, before it connects to or starts a daemon; with none running, a caller it cannot tell apart writes the file itself. If the daemon cannot make its job, it does not run agents' commands. This check is a guard, not a boundary: a command that sets out to can still start a program outside the job, by asking Windows Explorer to start it or by naming one of your own programs as its parent, and `imperium` can then take that program for yours.
+
+The daemon judges its local callers by the same rule. A parent that has exited, or whose process id a newer process took, leaves the caller unknown, and an unknown caller is never taken for you where only you may act: in the desktop app too, if the program that started it has exited (restart the app from the Start menu). The one gap that is expected is the one above Windows Explorer.
+
+**Who ran what.** Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
 
 ### Headless runs over SSH
 
@@ -1746,7 +1755,8 @@ checks are and are not):
   `runtime install` (with `--pack` as `runtime.install`'s `pack`), `update` and `use` (a path,
   `--build`, whose switch the daemon makes, or none) write nothing themselves, so a script, an
   alias or a copied `imperium` an agent runs is refused by the daemon all the same.
-  `runtime vllm setup|remove` still run in the command's own process; they refuse when it or a
+  `runtime vllm setup|remove` still run in the command's own process; they refuse when it cannot
+  be told apart while a daemon runs (above), and when it or a
   process it descends from carries the daemon's spawned mark (`IMPERIUM_SPAWNED_BY_DAEMON`),
   which every command the daemon runs for an agent carries. That is a guard, not a boundary: a
   process an agent starts outside its own tree, or a script that does what setup does, is not
@@ -2000,6 +2010,16 @@ subagent is widened in it, and run a scripted harness subagent end to end: its r
 the parent, an agent file's narrower tools hold, a refused harness starts nothing, a cancelled
 one stops and reports so (also before its first turn), and one started from a harness frame
 narrowed in its budget and attendance has that frame's cap and is unattended.
+
+**Typed tool built-ins.** A profile's `tools.*` built-ins are decided and run as the tools they
+stand for. An extension a profile installs asks the user every time in every permission mode,
+whatever rule or earlier answer exists, is refused where nobody attends, and stays withheld until
+the user approves it in the desktop app. `eval.run_tests` is a `run_command`; an evaluation runs
+it only in its throwaway sandbox.
+
+**Stopping a call.** When a profile cancels a branch, a `run_command` whose line is one command of
+the read-only set stops at once. A line with a second command, a pipe or a redirect, one the set
+does not know, and every command in a session with hooks run to their end.
 
 ### Git rules (implemented)
 

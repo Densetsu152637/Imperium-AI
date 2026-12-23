@@ -7,6 +7,7 @@ import { localEnabled } from "../../models/localModels";
 import { AgentsPanel } from "../../panels/AgentsPanel";
 import { ApprovalsPanel } from "../../panels/ApprovalsPanel";
 import { waitingApprovals } from "../../sessions/approvals";
+import { approvalEffects } from "../../sessions/toolEffects";
 import { BrowserPanel } from "../../panels/BrowserPanel";
 import { FilesPanel } from "../../panels/FilesPanel";
 import { ModelsPanel } from "../../panels/ModelsPanel";
@@ -23,7 +24,14 @@ import type { PanelCtx } from "./context";
 export const approvalsPanel = ({ state, workspace }: PanelCtx): PanelSpec => ({
   id: "approvals",
   title: `Approvals (${waitingApprovals(state.data.approvals).length})`,
-  body: <ApprovalsPanel approvals={state.data.approvals} onRespond={workspace.respondToApproval} onDismiss={workspace.dismissApproval} />,
+  body: (
+    <ApprovalsPanel
+      approvals={state.data.approvals}
+      onRespond={workspace.respondToApproval}
+      onDismiss={workspace.dismissApproval}
+      effectsOf={(approval) => approvalEffects(approval, state.toolEffectsOf)}
+    />
+  ),
 });
 
 /** The open session's subagents. */

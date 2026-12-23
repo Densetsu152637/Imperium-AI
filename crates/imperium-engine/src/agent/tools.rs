@@ -631,8 +631,24 @@ impl Agent {
             .launcher
             .as_ref()
             .ok_or("this session cannot start sessions")?;
+        // A local session does not start a hosted one because the agent asks: the user chooses
+        // hosted models. (An ignored name is not refused: the daemon chooses.)
+        if let Some(model) = args.model.as_deref()
+            && !launcher.model_choice_ignored()
+            && self.shared.keeps_off(model)
+        {
+            return Err(format!(
+                "no session was started: {model} is hosted and this session is local. Leave \
+                 `model` out (the new session takes this one's) or name a local model; a hosted \
+                 session is started by your user, or after they switch this session"
+            ));
+        }
+        // Without a model, the new session takes this one's: a local session starts a local
+        // one, and fails to start rather than take another when that model cannot run.
+        let own = self.shared.agents.model(ROOT_AGENT).map(|model| model.spec);
         let id = launcher
             .launch_request(crate::LaunchRequest {
+                session_model: own.as_deref(),
                 brief: &args.brief,
                 model: args.model.as_deref(),
                 reason: args
@@ -645,9 +661,20 @@ impl Agent {
                     .filter(|text| !text.trim().is_empty()),
             })
             .await?;
-        Ok(format!(
-            "started session {id}; its report will arrive as a message when it finishes"
-        ))
+        let mut answer =
+            format!("started session {id}; its report will arrive as a message when it finishes");
+        if let Some(model) = args.model.as_deref()
+            && launcher.model_choice_ignored()
+        {
+            let runs_on = launcher
+                .started_model(&id)
+                .unwrap_or_else(|| "the default model".into());
+            answer.push_str(&format!(
+                ". The model you named, {model}, was ignored: on an initiative turn the daemon \
+                 chooses it. The session runs on {runs_on}"
+            ));
+        }
+        Ok(answer)
     }
 
     pub(super) fn load_skill(&self, arguments: &str) -> Result<String, String> {

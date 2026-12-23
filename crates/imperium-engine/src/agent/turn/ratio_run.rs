@@ -314,6 +314,13 @@ impl Agent {
             checkpoints: self.shared.checkpoints.clone().filter(|_| sub.is_none()),
             aid_state: self.state.json(),
             queued: Some(Arc::clone(&self.inbox)),
+            session: Arc::new(self.ratio_reads()),
+            classes: self.ratio_classes(),
+            throwaway_commands: matches!(
+                self.workspace.sandbox(),
+                imperium_tools::Sandbox::Throwaway(_)
+            ),
+            hooked: !self.shared.extensions.hooks.is_empty(),
         }
     }
 
@@ -329,6 +336,7 @@ impl Agent {
             &harness.aliases,
             harness.headless,
             run,
+            self.shared.local_session(),
         )
     }
 
@@ -480,6 +488,7 @@ fn alias_models(
     aliases: &std::collections::BTreeMap<String, Option<String>>,
     headless: bool,
     run: &ResolvedModel,
+    local_session: bool,
 ) -> std::collections::BTreeMap<String, ResolvedModel> {
     if headless {
         return Default::default();
@@ -491,7 +500,10 @@ fn alias_models(
             let row = catalog
                 .iter()
                 .find(|row| row.id == *id || row.model.spec == *id)?;
-            (row.model.spec != run.spec).then(|| (id.clone(), row.model.clone()))
+            // A harness package is not the user choosing a model: a local session's alias of
+            // a hosted row stays at the run's own endpoint.
+            let kept = local_session && row.location == imperium_config::Location::Cloud;
+            (!kept && row.model.spec != run.spec).then(|| (id.clone(), row.model.clone()))
         })
         .collect()
 }
@@ -546,7 +558,7 @@ mod tests {
     #[test]
     fn an_alias_resolves_to_its_own_row_by_id_or_spec() {
         let catalog = [row("big", "a:big"), row("other", "b:other")];
-        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"), false);
         assert_eq!(resolved["big"].spec, "a:big");
         assert_eq!(
             resolved["b:other"].endpoint.base_url,
@@ -561,8 +573,18 @@ mod tests {
     #[test]
     fn the_runs_own_model_and_a_headless_run_stay_pinned() {
         let catalog = [row("run", "r:run"), row("big", "a:big")];
-        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"), false);
         assert!(!resolved.contains_key("run"));
-        assert!(alias_models(&catalog, &aliases(), true, &model("r:run")).is_empty());
+        assert!(alias_models(&catalog, &aliases(), true, &model("r:run"), false).is_empty());
+    }
+
+    #[test]
+    fn a_local_sessions_alias_of_a_hosted_row_is_not_used() {
+        let mut near = row("other", "b:other");
+        near.location = Location::Local;
+        let catalog = [row("big", "a:big"), near];
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"), true);
+        assert!(!resolved.contains_key("big"));
+        assert!(resolved.contains_key("b:other"));
     }
 }
