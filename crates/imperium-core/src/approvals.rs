@@ -345,7 +345,9 @@ impl Approvals {
         let ids: Vec<u64> = self
             .lock()
             .iter()
-            .filter(|(_, p)| p.info.kind == kind && p.info.session_id.as_deref() == Some(session_id))
+            .filter(|(_, p)| {
+                p.info.kind == kind && p.info.session_id.as_deref() == Some(session_id)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
