@@ -564,12 +564,25 @@ mod tests {
         let _ = agent.wait();
     }
 
+    /// Whether a child of this process can be a person at all: not when this test run's own tree
+    /// has a gap (on Windows, a run a service started) or carries the mark.
+    fn this_tree_can_vouch() -> bool {
+        let vouched = may_grant_from(std::process::id(), u32::MAX - 1, None);
+        if cfg!(not(windows)) && std::env::var_os(SPAWNED_MARK).is_none() {
+            assert!(vouched, "an unmarked tree reaches the top here");
+        }
+        vouched
+    }
+
     #[test]
     fn a_process_outside_the_daemons_tree_may_grant() {
         // The same child, judged by a "daemon" that is some other process: it is not below it.
         let mut person = child(false);
         settle();
-        assert!(may_grant_from(person.id(), u32::MAX - 1, None));
+        assert_eq!(
+            may_grant_from(person.id(), u32::MAX - 1, None),
+            this_tree_can_vouch()
+        );
         let _ = person.kill();
         let _ = person.wait();
     }
@@ -594,7 +607,10 @@ mod tests {
             .unwrap()
             .as_secs();
         assert!(!may_grant_from(late.id(), u32::MAX - 1, Some(now - 60)));
-        assert!(may_grant_from(late.id(), u32::MAX - 1, Some(now + 60)));
+        assert_eq!(
+            may_grant_from(late.id(), u32::MAX - 1, Some(now + 60)),
+            this_tree_can_vouch()
+        );
         let _ = late.kill();
         let _ = late.wait();
     }
