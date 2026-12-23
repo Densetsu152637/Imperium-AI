@@ -1,5 +1,8 @@
 //! The throwaway core on every OS: copy, manifest, extraction, apply, sweep, environment, caps.
 
+#[cfg(windows)]
+mod closed;
+
 use std::{
     ffi::OsString,
     fs,
@@ -1362,11 +1365,7 @@ fn a_folder_closed_to_the_user_is_still_removed() {
         for folder in ["shut/inner", "shut"] {
             set_protected_alone(&workspace.join(folder), CLOSED).unwrap();
         }
-        // Read the list rather than try to get in: an administrator's backup privilege, which a
-        // hosted runner holds, lists the folder whatever its list says.
-        let shut = labels::access_of(&workspace.join("shut")).unwrap();
-        assert!(shut.starts_with("D:P") && shut.ends_with("(A;OICI;FA;;;SY)"));
-        assert_eq!(shut.matches('(').count(), 1, "{shut}");
+        closed::assert_only_system(&workspace.join("shut"));
     };
 
     let run = Run::create(&world.root).unwrap();
