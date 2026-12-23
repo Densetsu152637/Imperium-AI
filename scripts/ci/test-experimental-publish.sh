@@ -40,6 +40,25 @@ if GITHUB_OUTPUT=/dev/null bash scripts/ci/build-matrix.sh macos intel > /dev/nu
   check "matrix: an unknown macOS target is refused" refused accepted
 fi
 
+# --- workflow shape ----------------------------------------------------------------------------
+experimental=.github/workflows/experimental.yml
+job() { awk -v j="  $1:" '$0 == j { f = 1; next } f && /^  [a-z#]/ { f = 0 } f' "$experimental"; }
+check "no workflow-wide group holds a system back" "0" "$(grep -c '^concurrency:' "$experimental" || true)"
+for os in linux windows macos; do
+  check "$os: built on its own verdict only" "    needs: [prepare, verdict-$os]" "$(job "build-$os" | grep '^    needs:' || true)"
+  check "$os: publishes one commit at a time" "      group: experimental-publish-$os" \
+    "$(job "publish-$os" | grep 'group:' || true)"
+  check "$os: its marker on its own verdict" "    needs: [prepare, verdict-$os]" "$(job "marker-$os" | grep '^    needs:' || true)"
+  check "$os: its marker never waits" "0" "$(job "marker-$os" | grep -c 'ci-os-status' || true)"
+  check "$os: its verdict waits for no other" "    needs: prepare" "$(job "verdict-$os" | grep '^    needs:' || true)"
+done
+# The release pull request (and a pull request into main) runs every suite, whatever it changed.
+for output in code web python_cas presence server remote_proto; do
+  check "ci.yml: a release pull request runs $output" "yes" \
+    "$(grep -Eq "^      $output: .*steps.train.outputs.full == 'true' \|\| github.base_ref == 'main'" \
+      .github/workflows/ci.yml && echo yes || echo no)"
+done
+
 # --- ci-os-verdict.sh -------------------------------------------------------------------------
 # verdict <run-status> [job=status/conclusion ...]: the verdicts for the fixture jobs, overridden.
 verdict() {
@@ -68,8 +87,23 @@ check "verdict: a shared check fails every OS" \
   "$(verdict completed 'web=completed/failure')"
 check "verdict: the CI gate is not a leg" "linux pass;windows pass;macos pass;" \
   "$(verdict completed 'CI gate=completed/failure')"
-check "verdict: skipped legs pass" "linux pass;windows pass;macos pass;" \
+check "verdict: a skipped or neutral leg is not passed" \
+  "linux pass;windows fail rust (windows-latest)=neutral;macos fail rust (macos-latest)=skipped;" \
   "$(verdict completed 'rust (macos-latest)=completed/skipped' 'rust (windows-latest)=completed/neutral')"
+check "verdict: a skipped suite, unexpanded, fails every OS (a draft run)" \
+  "linux fail rust=skipped;windows fail rust=skipped;macos fail rust=skipped;" \
+  "$(verdict completed 'rust=completed/skipped')"
+check "verdict: a system with no job of its own is not passed" \
+  "linux fail no job of its own succeeded;windows pass;macos fail no job of its own succeeded;" \
+  "$(jq -n '{run: {status: "completed"}, jobs: [
+    {name: "web", status: "completed", conclusion: "success"},
+    {name: "rust (windows-latest)", status: "completed", conclusion: "success"}]}' |
+    bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
+check "verdict: an expected job missing from a finished run fails" \
+  "linux fail missing web;windows fail missing web;macos fail missing web;" \
+  "$(jq -n '{run: {status: "completed"}, expected: ["detect", "web"], jobs: [
+    {name: "detect", status: "completed", conclusion: "success"}]}' |
+    bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
 check "verdict: still running waits" "linux pass;windows wait;macos pass;" \
   "$(verdict completed 'rust (windows-latest)=in_progress/')"
 check "verdict: an unfinished run waits even when its jobs are done" "linux wait;windows wait;macos wait;" \
@@ -79,7 +113,7 @@ check "verdict: a failure is decided before the run finishes" "linux wait;window
 check "verdict: no run yet waits" "linux wait;windows wait;macos wait;" \
   "$(jq -n '{run: null, jobs: []}' | bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
 check "verdict: a finished run with no jobs fails" \
-  "linux fail no CI jobs ran for it;windows fail no CI jobs ran for it;macos fail no CI jobs ran for it;" \
+  "linux fail no job of its own succeeded;windows fail no job of its own succeeded;macos fail no job of its own succeeded;" \
   "$(jq -n '{run: {status: "completed"}, jobs: [{name: "CI gate", status: "completed", conclusion: "success"}]}' |
     bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
 check "verdict: stable-markers and every CI gate are not legs" "linux pass;windows pass;macos pass;" \
@@ -97,7 +131,7 @@ check "verdict: a shared job still running holds every OS" "linux wait;windows w
 missing="$(jq '. + ["harnesses"]' <<< "$expected_json")"
 check "verdict: a job not created yet holds every OS until the run ends" "linux wait;windows wait;macos wait;" \
   "$(EXPECTED="$missing" verdict in_progress)"
-check "verdict: the finished run then decides" "linux pass;windows pass;macos pass;" \
+check "verdict: a finished run that lacks an expected job fails" "linux fail missing harnesses;windows fail missing harnesses;macos fail missing harnesses;" \
   "$(EXPECTED="$missing" verdict completed)"
 check "verdict: detect done but its dependants not yet created waits" "linux wait;windows wait;macos wait;" \
   "$(jq -n --argjson e "$expected_json" '{run: {status: "in_progress"}, expected: $e,
@@ -130,6 +164,14 @@ check "early pass: only the aggregates are exempt (late and gateway-x are report
   "$(needs_beyond_detect "$fixtures/graph.yml" | tr '\n' ';')"
 graph="$(needs_beyond_detect .github/workflows/ci.yml .github/workflows/presence-e2e.yml)"
 check "early pass: no CI job needs more than detect" "" "$graph"
+
+# Each system is decided while another still waits: a macOS leg running, or queued with no runner.
+for state in in_progress/ queued/; do
+  check "verdict: macOS $state holds up neither other system" "linux pass;windows pass;macos wait;" \
+    "$(EXPECTED="$expected_json" verdict in_progress "rust (macos-latest)=$state")"
+done
+check "verdict: a red Windows leaves Linux" "linux pass;windows fail rust (windows-latest)=failure;macos wait;" \
+  "$(EXPECTED="$expected_json" verdict in_progress 'rust (windows-latest)=completed/failure' 'rust (macos-latest)=queued/')"
 
 # --- ci-expected-jobs.sh ----------------------------------------------------------------------
 check "expected jobs: names or keys, top-level jobs only" \
@@ -227,7 +269,8 @@ plan="$(bash scripts/ci/experimental-prune-plan.sh v0.2.120-experimental < "$fix
 # v0.2.117 and the old -experimental.3 name go, and so does the leftover draft of v0.2.119. Of the
 # kept version's drafts, the one older than the stale limit goes and the young one (its job may
 # still be uploading) stays. The
-# draft of v0.2.116 is older than the kept version (a creator that stopped) and goes; the draft of
+# stale draft of v0.2.116 is older than the kept version (a creator that stopped) and goes, the young
+# one stays (an older commit may still be publishing it, two commits shortly after each other); the draft of
 # v0.2.300 may be a release being created and is left alone. Main, runtime-pack and tags only
 # resembling experimental ones (v0.2.x-experimental-odd) are never touched.
 check "prune: keeps each OS's newest build" \

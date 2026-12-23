@@ -14,7 +14,12 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # A stable release waits for the CI run of its promotion pull request if it is still going.
+    timeout-minutes: 170
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       version: ${{ steps.prepare.outputs.version }}
       prerelease: ${{ steps.prepare.outputs.prerelease }}
@@ -24,6 +29,18 @@ jobs:
           persist-credentials: false
       - id: prepare
         run: bash scripts/ci/release-prepare.sh "$GITHUB_REF_NAME"
+      # No CI runs on main or on tags: the promotion pull request into main must have passed on
+      # every OS, on the tree the tag holds.
+      - name: Require the promotion's CI
+        if: steps.prepare.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BASE: main
+        run: |
+          for os in linux windows macos; do
+            GITHUB_OUTPUT="$RUNNER_TEMP/ci-$os" bash scripts/ci/ci-os-status.sh "$GITHUB_SHA" "$os"
+            grep -qx passed=true "$RUNNER_TEMP/ci-$os"
+          done
 
   build:
     needs: prepare

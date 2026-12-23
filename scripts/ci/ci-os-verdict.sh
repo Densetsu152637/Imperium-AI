@@ -14,15 +14,16 @@
 # Aggregates are left out: every `CI gate*` job (it fails whenever any job fails, which would
 # make every family all-or-nothing) and `stable-markers` (it reports, it is not a check).
 #
-# Verdict. A job is fine when it finished as success, skipped or neutral (a skip is decided by
-# CI's own change detection, so a family whose legs were all skipped passes). A family fails as
-# soon as one of its jobs or a shared job finished any other way (failure, cancelled, timed out,
-# ...). It passes when every one of those jobs finished fine and no more can appear: either the
-# run has finished, or every job in `expected` has been created (each of ci.yml's jobs needs only
-# `detect`, so once they all exist none is still to come), so a slow macOS leg does not hold back
-# Windows or Linux. That holds while no job, including those of a called workflow such as
-# presence-e2e.yml, needs another job (test-experimental-publish.sh checks it); an `expected`
-# list that is empty or lacks `detect` allows no early pass. A finished run with no job for a family fails it.
+# Verdict. A job is fine only when it finished as success: a skipped suite proved nothing. A family
+# fails as soon as one of its jobs or a shared job finished any other way (skipped, neutral,
+# failure, cancelled, timed out, ...). It passes only with at least one successful job of its own,
+# every one of its jobs and the shared ones successful, and no more that can appear: either the run
+# has finished (then no job in `expected` may be missing), or every job in `expected` has been
+# created (each of ci.yml's jobs needs only `detect`, so once they all exist none is still to
+# come), so a slow macOS leg does not hold back Windows or Linux. That holds while no job,
+# including those of a called workflow such as presence-e2e.yml, needs another job
+# (test-experimental-publish.sh checks it); an `expected` list that is empty or lacks `detect`
+# allows no early pass.
 set -euo pipefail
 
 jq -r '
@@ -33,7 +34,7 @@ jq -r '
       elif $n | test("ubuntu|linux") then "linux"
       else "shared" end;
   def aggregate: .name | test("^(ci gate|stable[- ]markers)"; "i");
-  def ok: .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral";
+  def ok: .conclusion == "success";
   # Whether job name $n is an instance of ci.yml job display name $d.
   def instance($n; $d):
     $n == $d or ($n | startswith($d + " (")) or ($n | startswith($d + " / "))
@@ -49,12 +50,16 @@ jq -r '
   | . as $os
   | [$jobs[] | select(.family == $os or .family == "shared")] as $mine
   | [$mine[] | select(.status == "completed" and (ok | not))] as $bad
+  | [$expected[] | . as $d | select(any($state.jobs[]; instance(.name; $d)) | not)] as $missing
+  | any($mine[]; .family == $os) as $own
+  | "\($os) fail no job of its own succeeded" as $none
   | if $state.run == null then "\($os) wait"
     elif ($bad | length) > 0 then
       "\($os) fail " + ([$bad[] | "\(.name)=\(.conclusion)"] | join(", "))
     elif any($mine[]; .status != "completed") then "\($os) wait"
     elif $state.run.status == "completed" then
-      if ($mine | length) == 0 then "\($os) fail no CI jobs ran for it" else "\($os) pass" end
-    elif $created and ($mine | length) > 0 then "\($os) pass"
+      if ($missing | length) > 0 then "\($os) fail missing " + ($missing | join(", "))
+      elif $own then "\($os) pass" else $none end
+    elif $created then (if $own then "\($os) pass" else $none end)
     else "\($os) wait" end
 '

@@ -4,8 +4,12 @@
 // preview keeping its source in step, a lazy image settling) moves it with its element, and hides it
 // only once the element has left the window or been scrolled out of a panel or pane that clips it,
 // so a scroll the user did not make cannot take it away and a hidden element keeps no tooltip. It is `role="tooltip"`, linked
-// with aria-describedby while it shows, and positioned by shared/floating.ts. Hovering the tooltip
-// itself keeps it open. The element is the only child: the wrapper adds no box to the layout.
+// with aria-describedby while it shows, and positioned by shared/floating.ts. It holds text only and
+// never takes the pointer (`pointer-events: none`), so a press on what it covers reaches that and
+// closes it. It still stays while the pointer is over it (WCAG 1.4.13): the pointer's place is
+// compared with its box. That same check hides it when the pointer is found away from both with no
+// leave event (the element moved or was replaced under a resting pointer), unless keyboard focus
+// holds it. One tooltip shows at a time. The element is the only child: the wrapper adds no box.
 
 import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -26,6 +30,9 @@ function clippingAncestors(element: Element): Clip[] {
 const HOVER_DELAY_MS = 400;
 /** The grace period for moving from the element onto its tooltip. */
 const LEAVE_DELAY_MS = 120;
+
+/** Hides the tooltip that shows now: opening one closes the other. */
+const shown: { hide: (() => void) | null } = { hide: null };
 
 export function Tooltip({
   text,
@@ -51,9 +58,13 @@ export function Tooltip({
   const bubble = useRef<HTMLDivElement>(null);
   const timer = useRef<number>(0);
 
-  const clear = () => window.clearTimeout(timer.current);
+  const clear = () => {
+    window.clearTimeout(timer.current);
+    timer.current = 0;
+  };
   const hide = useCallback(() => {
     window.clearTimeout(timer.current);
+    timer.current = 0;
     setOpen(false);
     setPosition(null);
   }, []);
@@ -88,16 +99,35 @@ export function Tooltip({
 
   useEffect(() => {
     if (!open) return;
+    // Wanted also under a resting pointer: the control seen through a tooltip opens its own after its delay, or the pointer on row 2 would keep row 1's details.
+    if (shown.hide !== hide) shown.hide?.();
+    shown.hide = hide;
     const onKey = (event: KeyboardEvent) => event.key === "Escape" && hide();
     document.addEventListener("keydown", onKey, true);
     // A scroll moves the tooltip with its element; it goes once the element has scrolled out of the window.
     const onScroll = () => !place() && hide();
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", hide);
-    // A tap elsewhere hides a tooltip a tap showed.
+    // A press elsewhere hides it, on what it covers too: the tooltip itself is never the target.
     const onOutside = (event: PointerEvent) => !anchor.current?.contains(event.target as Node) && hide();
-    if (tapToShow) document.addEventListener("pointerdown", onOutside, true);
+    document.addEventListener("pointerdown", onOutside, true);
+    // The pointer over the element or over the tooltip's box keeps it; found anywhere else it goes
+    // after the grace period, whether or not a leave event said so. Keyboard focus keeps it.
+    const onMove = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      const box = bubble.current?.getBoundingClientRect();
+      const over = box !== undefined && event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+      if (over || anchor.current?.contains(event.target as Node)) {
+        window.clearTimeout(timer.current);
+        timer.current = 0;
+      } else if (timer.current === 0 && !anchor.current?.querySelector(":focus-visible")) {
+        timer.current = window.setTimeout(hide, LEAVE_DELAY_MS);
+      }
+    };
+    document.addEventListener("pointermove", onMove, true);
     return () => {
+      if (shown.hide === hide) shown.hide = null;
+      document.removeEventListener("pointermove", onMove, true);
       document.removeEventListener("pointerdown", onOutside, true);
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("scroll", onScroll, true);
@@ -129,8 +159,6 @@ export function Tooltip({
             role="tooltip"
             className="tooltip"
             style={position ? { left: position.left, top: position.top } : { left: 0, top: 0, visibility: "hidden" }}
-            onPointerEnter={clear}
-            onPointerLeave={() => hideAfter(LEAVE_DELAY_MS)}
           >
             {text}
           </div>,

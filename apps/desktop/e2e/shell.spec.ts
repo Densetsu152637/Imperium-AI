@@ -600,6 +600,72 @@ test.describe("the rail's rows (UIX/3)", () => {
     await expect(lines.first()).toHaveText("Fix the parser");
   });
 
+  // #848: the tooltip of the row under a resting pointer covered the next control and took its click.
+  /** Shows the session row's tooltip by hover and waits until it has settled. */
+  async function rowTooltip(page: Page) {
+    await openApp(page);
+    await panel(page, "Projects").locator("button.session-row-main").filter({ hasText: "Fix the parser" }).hover();
+    const tip = page.getByRole("tooltip");
+    await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
+    await tip.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+    return tip;
+  }
+
+  /**
+   * A point of the tooltip's box (which takes no pointer events, so what lies under it is found) over
+   * another control with a tooltip of its own, over one without, or over nothing with a tooltip. The
+   * control is marked `data-covered` and records a click as `data-covered-clicks`. Null when there is none.
+   */
+  const coveredPoint = (page: Page, under: "tipped control" | "control" | "no tooltip") =>
+    page.getByRole("tooltip").evaluate((tip, kind) => {
+      const box = tip.getBoundingClientRect();
+      for (let y = box.top + 3; y < box.bottom - 2; y += 4) {
+        for (let x = box.left + 3; x < box.right - 2; x += 4) {
+          const element = document.elementFromPoint(x, y);
+          const control = element?.closest("button");
+          const tipped = element?.closest(".tooltip-anchor") != null;
+          if (kind === "no tooltip" ? tipped : !control || control.matches(".session-row-main") || (kind === "tipped control" && !tipped)) continue;
+          control?.addEventListener("click", () => control.setAttribute("data-covered-clicks", "1"));
+          control?.setAttribute("data-covered", "");
+          return { x, y };
+        }
+      }
+      return null;
+    }, under);
+
+  test("a session row's tooltip stays while the pointer rests on it", async ({ page }) => {
+    const tip = await rowTooltip(page);
+    const point = await coveredPoint(page, "no tooltip");
+    expect(point, "a point of the tooltip with nothing under it that has a tooltip").not.toBeNull();
+    // One move, so no time passes between leaving the row and reaching the tooltip. The wait is longer
+    // than the hover delay plus the grace period: staying has no time limit (WCAG 1.4.13), so a slow
+    // machine only makes it longer.
+    await page.mouse.move(point!.x, point!.y);
+    await page.waitForTimeout(700);
+    await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
+  });
+
+  test("a session row's tooltip never takes the press on the control it covers", async ({ page }) => {
+    const tip = await rowTooltip(page);
+    const point = await coveredPoint(page, "control");
+    expect(point, "the tooltip covers a neighbouring control").not.toBeNull();
+    await page.mouse.move(point!.x, point!.y);
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(page.locator("[data-covered]")).toHaveAttribute("data-covered-clicks", "1");
+    await expect(tip).toHaveCount(0);
+  });
+
+  test("the control seen through a session row's tooltip shows its own tooltip in its place", async ({ page }) => {
+    const tip = await rowTooltip(page);
+    const point = await coveredPoint(page, "tipped control");
+    expect(point, "the tooltip covers a control that has a tooltip").not.toBeNull();
+    // The pointer rests on the covered control: after its hover delay its tooltip replaces the row's.
+    await page.mouse.move(point!.x, point!.y);
+    await expect(tip.locator(".tooltip-line").filter({ hasText: "Fix the parser" })).toHaveCount(0);
+    await expect(tip).toHaveCount(1);
+  });
+
   test("in a narrow rail a session's row gives the time's place to its title, and the tooltip says the time", async ({ page, daemon }) => {
     daemon.sessions = [fakeSession("s1", "Fix the parser"), fakeSession("s2", "Write the changelog")];
     await page.setViewportSize({ width: 860, height: 900 });

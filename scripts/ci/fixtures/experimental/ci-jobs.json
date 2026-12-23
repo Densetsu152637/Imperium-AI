@@ -4,7 +4,7 @@
   {"name": "workflows", "status": "completed", "conclusion": "success"},
   {"name": "web", "status": "completed", "conclusion": "success"},
   {"name": "deny", "status": "completed", "conclusion": "success"},
-  {"name": "source branch", "status": "completed", "conclusion": "skipped"},
+  {"name": "source branch", "status": "completed", "conclusion": "success"},
   {"name": "server image (amd64)", "status": "completed", "conclusion": "success"},
   {"name": "rust (ubuntu-22.04)", "status": "completed", "conclusion": "success"},
   {"name": "rust (windows-latest)", "status": "completed", "conclusion": "success"},

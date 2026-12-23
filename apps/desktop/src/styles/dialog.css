@@ -165,7 +165,8 @@
   color: var(--text-muted);
 }
 
-/* A tooltip does not take the pointer's attention, but it can be hovered so it does not vanish under it. */
+/* A tooltip holds text only and never takes the pointer: a press on what it covers reaches that
+   (#848). It still stays while the pointer is over its box; Tooltip.tsx compares the two. */
 .tooltip-anchor {
   display: contents;
 }
@@ -176,6 +177,7 @@
   padding: var(--sp-1) var(--sp-2);
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
+  pointer-events: none;
   animation: fade-in var(--dur-fast) var(--ease-standard);
 }
 
