@@ -99,6 +99,7 @@ export function Tooltip({
 
   useEffect(() => {
     if (!open) return;
+    // Wanted also under a resting pointer: the control seen through a tooltip opens its own after its delay, or the pointer on row 2 would keep row 1's details.
     if (shown.hide !== hide) shown.hide?.();
     shown.hide = hide;
     const onKey = (event: KeyboardEvent) => event.key === "Escape" && hide();
