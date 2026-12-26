@@ -2,7 +2,7 @@ import { Gauge, GitCompare, SlidersHorizontal, X } from "lucide-react";
 import type { BudgetStatus } from "@imperium/protocol";
 import { projectName } from "../environments/projectIcons";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
-import { Badge } from "@imperium/ui";
+import { Badge, Tooltip } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { Switch } from "../components/Switch";
 import { ROOT, breakdownUsed, describeUse, formatCost, formatCount, formatTokens, totals, type Entry, type SessionState } from "@imperium/client";
@@ -68,8 +68,12 @@ export function SessionDrawer({ session, models, localModels, onCompare, onSetRe
             ) : (
               <ul className="outputs">
                 {outputs.slice(-8).map((tool, index) => (
-                  <li key={index} className={tool.ok === false ? "failed" : undefined} title={tool.output}>
-                    {tool.summary}
+                  <li key={index} className={tool.ok === false ? "failed" : undefined}>
+                    {tool.output ? (
+                      <Tooltip text={tool.output} tapToShow>
+                        <span tabIndex={0}>{tool.summary}</span>
+                      </Tooltip>
+                    ) : tool.summary}
                   </li>
                 ))}
               </ul>
@@ -84,8 +88,10 @@ export function SessionDrawer({ session, models, localModels, onCompare, onSetRe
               <Switch checked={rendered} onChange={setRendered} label="Render Markdown" />
               Render Markdown
             </label>
-            <p className="muted" title={session.summary.project_dir}>
-              {projectName(session.summary.project_dir)} · {session.summary.isolation}
+            <p className="muted">
+              <Tooltip text={session.summary.project_dir} tapToShow>
+                <span tabIndex={0}>{projectName(session.summary.project_dir)} · {session.summary.isolation}</span>
+              </Tooltip>
             </p>
           </section>
           <section>
@@ -166,9 +172,9 @@ export function SessionFooter({ session, models, localModels, localRuntime = nul
       )}
       <span className="session-footer-spacer" />
       {sum.costUsd !== null && (
-        <span className="session-cost muted" title="Session cost">
-          {formatCost(sum.costUsd)}
-        </span>
+        <Tooltip text="Session cost" tapToShow>
+          <span className="session-cost muted" tabIndex={0}>{formatCost(sum.costUsd)}</span>
+        </Tooltip>
       )}
       {onCompare && !archived && (
         <IconButton
@@ -248,32 +254,32 @@ function ContextMeter({
       ? `${formatTokens(promptTokens)} prompt tokens`
       : "Context";
   const level = share === null ? "" : share >= 0.9 ? " full" : share >= 0.7 ? " high" : "";
+  const detail = breakdown
+    ? `Context: ${describeUse(breakdown)}${share !== null ? ` (${Math.round(share * 100)}%)` : ""}. Show the breakdown, totals, and outputs.`
+    : "Show the context breakdown, totals, and outputs";
   return (
-    <button
-      type="button"
-      className={`ghost context-meter${level}`}
-      onClick={onToggle}
-      aria-expanded={open}
-      aria-controls={controls}
-      title={
-        breakdown
-          ? `Context: ${describeUse(breakdown)}${share !== null ? ` (${Math.round(share * 100)}%)` : ""}. Show the breakdown, totals, and outputs.`
-          : "Show the context breakdown, totals, and outputs"
-      }
-    >
-      {share !== null && (
-        <span className="context-meter-bar" aria-hidden="true">
-          <span style={{ width: `${Math.max(share * 100, 2)}%` }} />
-        </span>
-      )}
-      <span className="context-meter-text">{text}</span>
-    </button>
+    <Tooltip text={detail}>
+      <button
+        type="button"
+        className={`ghost context-meter${level}`}
+        onClick={onToggle}
+        aria-expanded={open}
+        aria-controls={controls}
+      >
+        {share !== null && (
+          <span className="context-meter-bar" aria-hidden="true">
+            <span style={{ width: `${Math.max(share * 100, 2)}%` }} />
+          </span>
+        )}
+        <span className="context-meter-text">{text}</span>
+      </button>
+    </Tooltip>
   );
 }
 
 /**
  * A small mark when a budget over the session has passed an alert threshold: amber near the
- * limit, red when used up. Its title lists each such budget.
+ * limit, red when used up. Its tooltip lists each such budget.
  */
 function BudgetMark({
   budgets,
@@ -296,10 +302,12 @@ function BudgetMark({
         : ""),
   );
   return (
-    <span className={`budget-mark ${shown.level}`} role="status" title={lines.join("\n")}>
-      <Gauge aria-hidden="true" />
-      <span>{formatShare(shown.status.share)}</span>
-      <span className="visually-hidden">of {shown.status.label}</span>
-    </span>
+    <Tooltip text={lines.join("\n")} tapToShow>
+      <span className={`budget-mark ${shown.level}`} role="status" tabIndex={0}>
+        <Gauge aria-hidden="true" />
+        <span>{formatShare(shown.status.share)}</span>
+        <span className="visually-hidden">of {shown.status.label}</span>
+      </span>
+    </Tooltip>
   );
 }

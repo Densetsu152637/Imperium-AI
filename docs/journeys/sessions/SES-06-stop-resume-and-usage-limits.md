@@ -37,8 +37,9 @@ Edge and error branches
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
-| 1-3 | Ctrl+. toggles; Stop/Resume are buttons | Stopped banner is a `status`; badge text changes | banner text 4.5:1 | focus stays on the control or composer |
+| 1-3 | Ctrl+. toggles. Focus the header Stop or Resume button to see its shortcut | Stopped banner is a `status`; badge text changes | banner text 4.5:1 | focus stays on the control or composer |
 | 5 | WaitLine buttons reachable | elapsed time announced as label `waiting for <time>` | n/a | n/a |
+| 8 | Focus the budget indicator for usage, reset time, and what happens at the limit | The status includes the budget name and usage percentage | n/a | focus stays on the indicator |
 
 Variants
 
@@ -48,3 +49,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-26 APP-638 adds separate decisions and draft recovery in step 8.
+- 2026-12-26 APP-638 makes the header shortcuts and budget indicator details available on keyboard focus.

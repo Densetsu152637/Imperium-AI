@@ -1,6 +1,6 @@
 import { Bot, GitBranch, Play, Square } from "lucide-react";
 import { ProjectIcon } from "../environments/projectIcons";
-import { Notice, ToolGroup } from "@imperium/ui";
+import { Notice, ToolGroup, Tooltip } from "@imperium/ui";
 import { ProgramCard } from "./ProgramCard";
 import type { useFollowScroll } from "../sessions/useFollowScroll";
 import { WaitLine } from "../components/WaitLine";
@@ -22,24 +22,26 @@ export function SessionHeader({ session, icons, onStop, onResumeNow, stoppable, 
     <header className="session-top">
       <div className="session-head">
         <ProjectIcon choice={icons.iconFor(session.summary.project_dir)} />
-        <h3 className="session-title" title={sessionTitle(session)}>
-          {sessionTitle(session)}
+        <h3 className="session-title">
+          <Tooltip text={sessionTitle(session)} describe={false} tapToShow>
+            <span tabIndex={0}>{sessionTitle(session)}</span>
+          </Tooltip>
         </h3>
         <StatusBadge session={session} />
         <ToolFailureCounter session={session} />
         {stoppable && (
-          <button
-            className="stop-session ghost danger"
-            onClick={() => onStop(true)}
-            title={`Stop: pause the agent and its subagents at their next safe point (${stopKeys})`}
-          >
-            <Square aria-hidden="true" /> Stop
-          </button>
+          <Tooltip text={`Stop: pause the agent and its subagents at their next safe point (${stopKeys})`}>
+            <button type="button" className="stop-session ghost danger" onClick={() => onStop(true)}>
+              <Square aria-hidden="true" /> Stop
+            </button>
+          </Tooltip>
         )}
         {stopped ? (
-          <button className="resume-now primary" onClick={() => onStop(false)} title={`Resume all work (${stopKeys})`}>
-            <Play aria-hidden="true" /> Resume
-          </button>
+          <Tooltip text={`Resume all work (${stopKeys})`}>
+            <button type="button" className="resume-now primary" onClick={() => onStop(false)}>
+              <Play aria-hidden="true" /> Resume
+            </button>
+          </Tooltip>
         ) : (
           session.status === "paused" && (
             <button className="resume-now primary" onClick={onResumeNow}>
@@ -80,15 +82,17 @@ export function SessionNotes({ session, titleOf = () => null, onOpenSession, onV
             </button>
           )}
           {onMerge && !archived && session.summary.worktrees.length > 0 && (
-            <button type="button" className="link" onClick={onMerge} disabled={session.busy} title="Apply this branch's file changes to the session it was branched from">
-              Merge into source…
-            </button>
+            <Tooltip text="Apply this branch's file changes to the session it was branched from">
+              <button type="button" className="link" onClick={onMerge} disabled={session.busy}>
+                Merge into source…
+              </button>
+            </Tooltip>
           )}
         </p>
       )}
 
       {session.summary.started_by && (
-        <p className="branch-note muted" title={startedByNote(session.summary.started_by)}>
+        <p className="branch-note muted">
           <Bot aria-hidden="true" />
           <span>{startedByNote(session.summary.started_by)}</span>
         </p>

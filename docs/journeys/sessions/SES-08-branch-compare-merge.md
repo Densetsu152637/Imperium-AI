@@ -34,7 +34,7 @@ Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
 | 1 | Branch action reachable by Tab on the message (not hover-only) | "Branch from here" | n/a | opened session composer |
 | 2 | Checkboxes by Space | "Models to compare" group; "Message for every model" | 4.5:1 | drawer first control; Esc closes |
-| 5 | Dialog focus trap; Esc | Dialog titled "Merge branch" | danger/primary distinguishable | Merge not default if destructive (check) |
+| 5 | Focus "Merge into source…" for an explanation. Esc closes the dialog | Dialog titled "Merge branch" | danger/primary distinguishable | Merge not default if destructive (check) |
 
 Variants
 
@@ -44,3 +44,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-26 APP-638 makes the explanation for "Merge into source…" available on keyboard focus in step 5.

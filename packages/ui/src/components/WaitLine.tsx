@@ -92,7 +92,6 @@ export function WaitLine({ view, compact = false, stopShortcut, modelAliases, ..
             type="button"
             className="primary small"
             disabled={!!handlers.budgetDisabledReason}
-            title={handlers.budgetDisabledReason}
             onClick={() => handlers.onBudget?.(true)}
           >
             Send anyway
