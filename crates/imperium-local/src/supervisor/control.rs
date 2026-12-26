@@ -148,7 +148,7 @@ impl Supervisor {
             uncapped: false,
             extra_reply: 0,
         };
-        self.acquire_slot(model, holder, request, reason, true)
+        self.acquire_slot(model, holder, request, AcquireMode::Automatic(reason))
             .await
             .map(drop)
             .map_err(|error| error.to_string())

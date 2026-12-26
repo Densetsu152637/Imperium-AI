@@ -54,7 +54,10 @@ pub(crate) async fn test_model(
     };
     result.load_seconds = started.elapsed().as_secs_f64();
     let sent = Instant::now();
-    let Some(answer) = post_test(&base_url, api_key, &body, &mut result, sent).await else {
+    let reporter = lease
+        .as_ref()
+        .and_then(|(_, held)| held.failure_reporter.as_ref());
+    let Some(answer) = post_test(&base_url, api_key, &body, &mut result, sent, reporter).await else {
         return Ok(result);
     };
     result.tokens_per_s = answer.tokens_per_s.or_else(|| {
@@ -85,6 +88,7 @@ async fn post_test(
     body: &Value,
     result: &mut ModelTestResult,
     sent: Instant,
+    reporter: Option<&imperium_api::LocalFailureReporter>,
 ) -> Option<Answer> {
     let http = reqwest::Client::new();
     let mut request = http
@@ -109,8 +113,13 @@ async fn post_test(
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        let detail: String = text.chars().take(300).collect();
-        result.message = Some(format!("the server answered {status}: {detail}"));
+        let recovery = reporter
+            .filter(|_| status.is_server_error())
+            .and_then(|report| report(&text));
+        result.message = Some(recovery.unwrap_or_else(|| {
+            let detail: String = text.chars().take(300).collect();
+            format!("the server answered {status}: {detail}")
+        }));
         return None;
     }
     let answer = match serde_json::from_str::<Value>(&text) {
@@ -162,7 +171,7 @@ async fn lease_local(
     };
     let acquired = tokio::time::timeout(
         TEST_TIMEOUT,
-        supervisor.acquire_with(&resolved.model, "models.test", request),
+        supervisor.acquire_for_test(&resolved.model, request),
     )
     .await;
     let held = match acquired {

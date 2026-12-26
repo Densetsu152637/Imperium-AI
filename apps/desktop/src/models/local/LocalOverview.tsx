@@ -60,6 +60,7 @@ const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
  */
 function placement(row: LocalModelRow): string {
   if (row.problem) return "cannot run here";
+  if (row.recovery) return "automatic loading paused";
   if (!row.loaded && row.placement === "none") return "too large for this machine";
   const clamped = row.pool_clamped ? " · KV pool cut to fit the GPU" : "";
   const plan = `${memoryPlan(row)}${expertsNote(row)}`;
@@ -483,7 +484,7 @@ function ModelTable({
               name={row.alias ?? row.id}
               {...tuningOf(tuning.status, row.id)}
               inUse={tuning.status?.in_use ?? true}
-              disabled={!client || busyTuning || row.problem != null || rowIsOff(listing, row)}
+              disabled={!client || busyTuning || row.problem != null || row.recovery != null || rowIsOff(listing, row)}
               onTune={() => tuning.tune(row.id)}
               onCancel={tuning.cancel}
             />
@@ -614,7 +615,7 @@ function ModelRows({
   const name = row.alias ?? row.id;
   const reasonId = useId();
   // A problem and a flag say why in a row of their own; an off model already carries its badge.
-  const blockedRow = row.problem ?? (!isDefault && offReason === null ? blocked : null);
+  const blockedRow = row.problem ?? row.recovery ?? (!isDefault && offReason === null ? blocked : null);
   return (
     <>
       <tr role="row" className={[unusable ? "unusable" : null, hidden ? "model-hidden" : null].filter(Boolean).join(" ") || undefined} title={row.path}>
@@ -660,7 +661,7 @@ function ModelRows({
           {row.context != null && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
         </td>
         <td role="cell" className="model-fit">
-          <Badge tone={row.loaded ? "ok" : "neutral"} title={row.problem ?? `needs ${gib(row.required_bytes)}`}>
+          <Badge tone={row.loaded ? "ok" : "neutral"} title={row.problem ?? row.recovery ?? `needs ${gib(row.required_bytes)}`}>
             {fit}
           </Badge>
         </td>

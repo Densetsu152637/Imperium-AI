@@ -94,7 +94,7 @@ export function defaultOffer(
   answered: boolean,
 ): LocalModelRow | null {
   if (answered || listing.default_model || !listing.local_enabled) return null;
-  return listing.models.find((row) => row.enabled && !row.problem && (row.loaded || row.placement !== "none")) ?? null;
+  return listing.models.find((row) => row.enabled && !row.problem && !row.recovery && (row.loaded || row.placement !== "none")) ?? null;
 }
 
 /**
@@ -164,6 +164,7 @@ export function defaultBlocked(
   classifier: FlaggedClassifier,
 ): string | null {
   if (row.problem) return row.problem;
+  if (row.recovery) return row.recovery;
   if (off !== null) return `Off: ${off}`;
   if (!row.refusals_removed) return null;
   if (classifier.kind === "pending") return "Its refusals look removed. Checking the auto-mode classifier setting…";

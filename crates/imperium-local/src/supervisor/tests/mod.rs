@@ -8,6 +8,7 @@ mod drafting;
 mod loading;
 mod moe_sizing;
 mod queue;
+mod recovery;
 mod residency;
 mod tuned;
 
@@ -26,6 +27,8 @@ struct FakeLauncher {
     launched: Mutex<Vec<(String, Vec<String>)>>,
     /// A server given a draft model refuses to start (an incompatible draft).
     refuse_drafts: std::sync::atomic::AtomicBool,
+    start_error: Mutex<Option<String>>,
+    exit_reason: Arc<Mutex<Option<String>>>,
     /// Every start fails.
     fail_all: std::sync::atomic::AtomicBool,
     /// The next this many starts fail (a transient failure).
@@ -40,11 +43,16 @@ struct FakeServer {
     url: String,
     running: Arc<AtomicUsize>,
     speculating: Option<bool>,
+    exit_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl Server for FakeServer {
     fn base_url(&self) -> &str {
         &self.url
+    }
+
+    fn exited(&self) -> Option<String> {
+        lock(&self.exit_reason).clone()
     }
 
     fn speculating(&self) -> SpeculatingFuture<'_> {
@@ -64,6 +72,9 @@ impl Launcher for FakeLauncher {
         Box::pin(async move {
             self.launches.fetch_add(1, Ordering::SeqCst);
             lock(&self.launched).push((spec.backend.id().to_string(), spec.args()));
+            if let Some(reason) = lock(&self.start_error).clone() {
+                return Err(LaunchError::exited("could not start".into(), reason));
+            }
             if self.time_out.load(Ordering::SeqCst) {
                 return Err(LaunchError::timed_out(
                     "the model did not load within 600 s".to_string(),
@@ -88,6 +99,7 @@ impl Launcher for FakeLauncher {
             Ok(Box::new(FakeServer {
                 url: format!("http://fake/{}/v1", spec.model_id),
                 running: Arc::clone(&self.running),
+                exit_reason: Arc::clone(&self.exit_reason),
                 speculating: (spec.draft.is_some() && self.no_speculation.load(Ordering::SeqCst))
                     .then_some(false),
             }) as Box<dyn Server>)

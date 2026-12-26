@@ -247,7 +247,13 @@ async fn handle(api: &ApiState, body: &[u8]) -> Result<Response, ApiError> {
     if !status.is_success() {
         call.abandon();
         let text = response.text().await.unwrap_or_default();
-        return Err(ApiError::upstream(status.as_u16(), &failure_detail(&text)));
+        let recovery = lease
+            .as_ref()
+            .and_then(|lease| lease.failure_reporter.as_ref())
+            .filter(|_| status.is_server_error())
+            .and_then(|report| report(&text));
+        let detail = recovery.unwrap_or_else(|| failure_detail(&text));
+        return Err(ApiError::upstream(status.as_u16(), &detail));
     }
     if streaming {
         return Ok(stream(call, response, lease, wants_usage));

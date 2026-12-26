@@ -327,8 +327,7 @@ pub struct LoadedStatus {
     pub draft: Option<String>,
     /// Why a configured draft model is not in use, if so (it runs without it).
     pub draft_notice: Option<String>,
-    /// Its server exited on its own: calls wait until it is unloaded ([`Reason::Crashed`]) and
-    /// loaded again.
+    /// Its server stopped serving and will be unloaded ([`Reason::Crashed`]).
     pub crashed: bool,
 }
 

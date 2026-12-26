@@ -10,6 +10,7 @@ import type {
   DownloadJob,
   EnvironmentListResult,
   InitiativeNotice,
+  LocalModelListResult,
   ModelResidency,
   RuntimeInstallJob,
   SessionEventParams,
@@ -120,6 +121,14 @@ const sessionCreated = (ctx: NotificationContext): NotificationHandler => (param
 const modelResidency = (ctx: NotificationContext): NotificationHandler => (params) => {
   const move = params as ModelResidency;
   ctx.setResidency((all) => applyResidency(all, move, Date.now()));
+  if (move.reason === "crashed") {
+    void ctx.client.call<LocalModelListResult>("models.local").then(
+      (models) => {
+        if (ctx.live()) ctx.setLocalModels(models);
+      },
+      () => undefined,
+    );
+  }
 };
 
 const downloadProgress = (ctx: NotificationContext): NotificationHandler => (params) => {

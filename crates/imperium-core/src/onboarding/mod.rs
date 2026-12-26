@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-use imperium_api::{LocalModels, LocalRequest};
+use imperium_api::LocalRequest;
 use imperium_config::{SetError, Settings};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::runtime::{

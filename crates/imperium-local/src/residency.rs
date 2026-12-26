@@ -121,8 +121,8 @@ pub enum Reason {
     Stopped,
     /// The free memory measured on the machine changed.
     Budget,
-    /// Its server exited on its own: it is taken out of the loaded set, and the next call for
-    /// it loads it again (after [`crash_backoff`] when it keeps crashing).
+    /// Its server stopped serving and is taken out of the loaded set. Calls may reload it
+    /// after [`crash_backoff`] unless GPU recovery requires a manual restart.
     Crashed,
     /// A knowledge agent's fork ended: its slot was saved, cells and all, to be restored if
     /// another agent takes the slot.
@@ -141,6 +141,30 @@ pub fn crash_backoff(streak: u32) -> Duration {
             .checked_mul(1 << (n - 2).min(16))
             .map_or(MOST, |wait| wait.min(MOST)),
     }
+}
+
+/// Whether an error from a runtime explicitly reports a lost graphics device.
+pub(crate) fn device_lost(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    [
+        "device lost",
+        "device loss",
+        "device was lost",
+        "lost device",
+        "device has been lost",
+        "device is lost",
+        "device_lost",
+        "device removed",
+        "device_removed",
+        "device_reset",
+        "errordevicelost",
+        "cuda_error_context_is_destroyed",
+        "hiperrorcontextisdestroyed",
+        "mtlcommandbuffererrordeviceremoved",
+        "gpu has fallen off the bus",
+    ]
+    .iter()
+    .any(|signature| text.contains(signature))
 }
 
 impl Reason {

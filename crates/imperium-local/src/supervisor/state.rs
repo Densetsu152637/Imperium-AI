@@ -104,9 +104,19 @@ impl Loaded {
         self.pool.in_use()
     }
 
-    /// Whether its server has exited on its own.
+    /// Why this server stopped serving, if observed by a request or by the server monitor.
+    pub(super) fn exit_reason(&self) -> Option<String> {
+        self.pool
+            .device_failure
+            .as_ref()
+            .and_then(DeviceFailure::reason)
+            .map(str::to_owned)
+            .or_else(|| self.server.exited())
+    }
+
+    /// Whether its server stopped serving.
     pub(super) fn has_crashed(&self) -> bool {
-        self.crashed || self.server.exited().is_some()
+        self.crashed || self.exit_reason().is_some()
     }
 
     /// The pool a call of `request` needs this server restarted with, when it does not fit the
@@ -260,15 +270,6 @@ pub(super) struct State {
     pub(super) agent_models: HashMap<String, String>,
     /// The sessions that have ended and not been resumed, whose calls are not remembered.
     pub(super) ended_sessions: HashSet<String>,
-}
-
-/// A model's recent crashes.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Crash {
-    /// When it last crashed (Tokio's clock, which tests can advance).
-    pub(super) at: tokio::time::Instant,
-    /// Crashes in a row, each within [`CRASH_STREAK`] of the one before.
-    pub(super) streak: u32,
 }
 
 /// Tokens generated over the seconds spent generating them, over a model's recent calls.

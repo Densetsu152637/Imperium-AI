@@ -1172,10 +1172,13 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   model's server gone takes no slot on it and waits; the controller (on that signal or its next
   look) unloads it with reason `crashed` (`detail` says how it ended), whoever held it, since
   nothing can be saved from a dead server; the waiting call, or the next one, loads it again. A
-  model that crashes again within 10 minutes stays down before it is reloaded:
-  0 s after the first crash, then 5 s, doubling to at most 5 minutes
-  (`ResidencyPolicy::crash_backoff`), so a server that dies as it loads does not spin. Calls
-  holding a slot when the server died fail as before.
+  model that crashes again within 10 minutes stays down before it is reloaded.
+  The first crash has no delay. The next waits 5 seconds, then the delay doubles
+  up to 5 minutes (`ResidencyPolicy::crash_backoff`).
+  A reported graphics device loss or three GPU server crashes in one minute pause
+  automatic loading. The model row and calls asking for it show why. Once the GPU
+  is ready, choose **Test** in Local models or run `imperium models test <model>`
+  to start it again. A successful start clears the pause for the running daemon.
 - **The budget follows the machine.** Every 30 s the controller reads the free VRAM (and, while
   no model is loaded, the available RAM) the way the start did, `[hardware]` overrides included,
   and moves the budget when it changed by 512 MiB or more: VRAM is what is free plus what the
