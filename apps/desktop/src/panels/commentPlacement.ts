@@ -47,7 +47,7 @@ function placeComment(overlay: HTMLElement, range: Range, transcript: HTMLElemen
     rect.right > visible.left && rect.left < visible.right && rect.bottom > visible.top && rect.top < visible.bottom,
   ) ?? rects.at(-1) ?? range.getBoundingClientRect();
 
-  overlay.style.maxWidth = `${Math.max(0, viewport.right - viewport.left - 2 * VIEWPORT_MARGIN)}px`;
+  overlay.style.setProperty("max-width", `${Math.max(0, viewport.right - viewport.left - 2 * VIEWPORT_MARGIN)}px`);
   const { width, height } = overlay.getBoundingClientRect();
   const minTop = viewport.top + VIEWPORT_MARGIN;
   const maxTop = viewport.bottom - VIEWPORT_MARGIN - height;
@@ -58,8 +58,8 @@ function placeComment(overlay: HTMLElement, range: Range, transcript: HTMLElemen
   // When a valid selection is below the visible transcript, keep the action on the visible side.
   const top = below <= maxTop && (last.top < visible.bottom || above < minTop) ? below : above;
   const left = clamp(last.right, visible.left, visible.right);
-  overlay.style.top = `${clamp(top, minTop, maxTop)}px`;
-  overlay.style.left = `${clamp(left, minLeft, maxLeft)}px`;
+  overlay.style.setProperty("top", `${clamp(top, minTop, maxTop)}px`);
+  overlay.style.setProperty("left", `${clamp(left, minLeft, maxLeft)}px`);
 }
 
 /** Whether a portal can accept interaction on behalf of its owning transcript. */
