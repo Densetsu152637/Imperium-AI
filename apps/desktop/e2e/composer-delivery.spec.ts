@@ -96,9 +96,10 @@ test("a late built-in refusal restores the command only in the source session", 
   const attempt = { session_id: "s1", command: "code_review", args: "main" };
   const refusal = "The review command was refused.";
   const newer = "Changelog draft";
-  const held = Promise.withResolvers<void>();
+  let release = (): void => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
   daemon.on("session.builtin", async () => {
-    await held.promise;
+    await held;
     throw new Error(refusal);
   });
 
@@ -120,7 +121,7 @@ test("a late built-in refusal restores the command only in the source session", 
     await openSession(second);
     await box.fill(newer);
   } finally {
-    held.resolve();
+    release();
   }
 
   await expect(page.getByRole("alert").filter({ hasText: "Could not run the command" })).toContainText(refusal);
