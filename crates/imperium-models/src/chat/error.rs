@@ -34,12 +34,38 @@ pub enum ModelError {
         /// rate-limit reset header.
         retry_after_s: Option<u64>,
     },
+    /// The upstream reported an error inside a successfully opened generation stream.
+    #[error("model endpoint reported an error in its stream: {0}")]
+    Stream(String),
     #[error("could not decode the model's stream: {0}")]
     Decode(String),
     /// The Imperium Cloud gateway refused or failed the call in a way the client reports as it
     /// is, rather than as an HTTP status to retry.
     #[error("{}", .0.message)]
     Cloud(CloudFailure),
+}
+
+/// Extracts a bounded, masked diagnostic from an OpenAI-compatible stream's error field.
+pub fn stream_error_detail(error: &serde_json::Value) -> Option<String> {
+    if error.is_null() {
+        return None;
+    }
+    let detail = error.as_str().map_or_else(
+        || {
+            ["message", "code", "type"]
+                .iter()
+                .filter_map(|key| error[*key].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
+        str::to_owned,
+    );
+    let detail = if detail.is_empty() {
+        "the upstream server reported an error"
+    } else {
+        &detail
+    };
+    Some(imperium_api::mask_keys(detail).chars().take(2000).collect())
 }
 
 /// What kind of refusal or failure the Imperium Cloud gateway gave.

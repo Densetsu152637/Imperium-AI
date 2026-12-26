@@ -1176,9 +1176,13 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   The first crash has no delay. The next waits 5 seconds, then the delay doubles
   up to 5 minutes (`ResidencyPolicy::crash_backoff`).
   A reported graphics device loss or three GPU server crashes in one minute pause
-  automatic loading. The model row and calls asking for it show why. Once the GPU
-  is ready, choose **Test** in Local models or run `imperium models test <model>`
-  to start it again. A successful start clears the pause for the running daemon.
+  automatic loading. That window includes crashes before the server is ready when
+  there is no startup diagnostic. An inference stream can report device loss after
+  sending part of its answer. The model row and calls asking for it show why.
+  Once the GPU is ready, choose **Test** in Local models or run
+  `imperium models test <model>` from your own local terminal. A successful start
+  clears the pause and updates open desktops. In server mode, an operator can
+  restart the daemon once the GPU is ready.
 - **The budget follows the machine.** Every 30 s the controller reads the free VRAM (and, while
   no model is loaded, the available RAM) the way the start did, `[hardware]` overrides included,
   and moves the budget when it changed by 512 MiB or more: VRAM is what is free plus what the

@@ -28,6 +28,7 @@ struct FakeLauncher {
     /// A server given a draft model refuses to start (an incompatible draft).
     refuse_drafts: std::sync::atomic::AtomicBool,
     start_error: Mutex<Option<String>>,
+    unexplained_start: std::sync::atomic::AtomicBool,
     exit_reason: Arc<Mutex<Option<String>>>,
     /// Every start fails.
     fail_all: std::sync::atomic::AtomicBool,
@@ -72,6 +73,12 @@ impl Launcher for FakeLauncher {
         Box::pin(async move {
             self.launches.fetch_add(1, Ordering::SeqCst);
             lock(&self.launched).push((spec.backend.id().to_string(), spec.args()));
+            if self.unexplained_start.load(Ordering::SeqCst) {
+                return Err(LaunchError::unexplained_exit(
+                    "the server exited before it was ready".into(),
+                    "exit status: 1".into(),
+                ));
+            }
             if let Some(reason) = lock(&self.start_error).clone() {
                 return Err(LaunchError::exited("could not start".into(), reason));
             }

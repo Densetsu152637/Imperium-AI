@@ -1,5 +1,6 @@
 //! Planning and carrying out a load, including the swaps it needs.
 
+use super::recovery::uses_gpu;
 use super::*;
 use crate::preflight::{self, Need};
 use crate::residency::device_lost;
@@ -120,6 +121,9 @@ impl Supervisor {
         }
         // A server that keeps crashing stays down a while before it is loaded again.
         let crash = state.crashes.get(&model.id)?;
+        if crash.streak == 0 {
+            return None;
+        }
         let decider = Arc::clone(&*lock(&self.policy));
         (crash.at.elapsed() < decider.crash_backoff(&model.id, crash.streak))
             .then_some(Plan::Backoff)
@@ -300,22 +304,11 @@ impl Supervisor {
         let server = Arc::clone(&booted.server);
         let seconds = booted.seconds;
         let bytes = booted.placement.vram_bytes + booted.placement.ram_bytes;
+        let moved = self.load_move(&boot, &booted);
         let loaded = loaded_entry(&boot, holder, booted, pool, key, launch, stale);
-        {
-            let mut state = lock(&self.state);
-            state.load_seconds.insert(model.id.clone(), seconds);
-            state.set_admitted(call, true);
-            if mode == AcquireMode::UserTest
-                && state
-                    .crashes
-                    .get(&model.id)
-                    .is_some_and(|crash| crash.pause.is_some())
-            {
-                state.crashes.remove(&model.id);
-            }
-            state.loaded.insert(model.id.clone(), loaded);
-        }
+        lock(&self.state).publish_load(&model.id, call, mode, loaded, seconds);
         lock(&self.memory).load_ended(&model.id, true);
+        self.record(moved);
         drop(swapping);
         self.changed.notify_waiters();
         if replaced || restorable > 0 {
@@ -344,8 +337,13 @@ impl Supervisor {
         failure: BootFailure,
     ) -> String {
         // The next load must see the pause before it can take the swap lock.
-        let recovery = failed_device(boot, &failure.error)
-            .then(|| lock(&self.state).pause_for_device_loss(&boot.model.id));
+        let recovery = if failed_device(boot, &failure.error) {
+            Some(lock(&self.state).pause_for_device_loss(&boot.model.id))
+        } else if failure.error.unexplained_exit {
+            self.recovery_problem(&boot.model.id)
+        } else {
+            None
+        };
         drop(swapping);
         lock(&self.memory).load_ended(&boot.model.id, false);
         self.changed.notify_waiters();

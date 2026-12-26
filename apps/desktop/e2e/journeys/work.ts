@@ -1,6 +1,6 @@
 // The work panels' journeys: J9 (Review) and J11 (Local models).
 
-import { MODEL_TABLE, fakeLocalModels, fakeReview } from "../fake-data.ts";
+import { MODEL_TABLE, fakeLocalModels, fakeReview, localModel } from "../fake-data.ts";
 import { expect } from "../fixtures.ts";
 import { openApp, panel, type Journey } from "./journey.ts";
 
@@ -189,5 +189,16 @@ export const J11: Journey = {
     await expect(row).toContainText(/loaded · 0\/1 busy/);
     await expect(row.getByRole("button", { name: "Unload" })).toBeVisible();
     expect(local.models.map((model) => [model.id, model.loaded])).toEqual([["tiny-q4", true]]);
+
+    // A crash pauses automatic loads. A retry from another client is reflected in this dialog.
+    const recovery = "The server reported graphics device loss. Use Test to retry.";
+    local.models = [{ ...localModel("tiny-q4", false), recovery }];
+    daemon.notify("model.residency", { action: "unload", reason: "crashed", model_id: "tiny-q4", ok: true, bytes: 0, seconds: 0 });
+    await expect(models.getByText(recovery, { exact: true })).toBeVisible();
+    await expect(row.getByRole("button", { name: "Test", exact: true })).toBeEnabled();
+    local.models = [localModel("tiny-q4", true)];
+    daemon.notify("model.residency", { action: "load", reason: "request", model_id: "tiny-q4", ok: true, bytes: 512, seconds: 0 });
+    await expect(models.getByText(recovery, { exact: true })).toHaveCount(0);
+    await expect(row.getByRole("button", { name: "Unload" })).toBeVisible();
   },
 };

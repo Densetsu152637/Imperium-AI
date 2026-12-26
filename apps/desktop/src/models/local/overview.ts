@@ -158,7 +158,7 @@ export async function flaggedClassifier(call: Call): Promise<FlaggedClassifier> 
  * the setting has been read.
  */
 export function defaultBlocked(
-  row: Pick<LocalModelRow, "problem" | "refusals_removed">,
+  row: Pick<LocalModelRow, "problem" | "recovery" | "refusals_removed">,
   spec: string,
   off: string | null,
   classifier: FlaggedClassifier,

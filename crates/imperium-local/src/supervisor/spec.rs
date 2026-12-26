@@ -197,6 +197,8 @@ pub struct LaunchError {
     /// The server process exited while loading: why, as its log says it. The same cause twice
     /// running flags the model unusable.
     pub exit_cause: Option<String>,
+    /// The process exited before it was ready and left no diagnostic in its log.
+    pub unexplained_exit: bool,
 }
 
 impl LaunchError {
@@ -205,6 +207,7 @@ impl LaunchError {
             message,
             timed_out: true,
             exit_cause: None,
+            unexplained_exit: false,
         }
     }
 }
@@ -216,6 +219,17 @@ impl LaunchError {
             message,
             timed_out: false,
             exit_cause: Some(cause),
+            unexplained_exit: false,
+        }
+    }
+
+    /// The process stopped before it was ready, without explaining the exit.
+    pub fn unexplained_exit(message: String, status: String) -> Self {
+        Self {
+            message,
+            timed_out: false,
+            exit_cause: Some(status),
+            unexplained_exit: true,
         }
     }
 
@@ -226,6 +240,7 @@ impl LaunchError {
             message,
             timed_out: true,
             exit_cause: None,
+            unexplained_exit: false,
         }
     }
 }
@@ -237,6 +252,7 @@ impl From<String> for LaunchError {
             message,
             timed_out: false,
             exit_cause: None,
+            unexplained_exit: false,
         }
     }
 }

@@ -30,7 +30,7 @@ impl RecoveryPause {
     fn message(self, model: &str) -> String {
         format!(
             "Automatic loading of {model} is paused because {}. Once the GPU is ready, \
-             choose Test in Local models or run `imperium models test` with its ID.",
+             choose Test in Local models or run `imperium models test` from your own terminal.              In server mode, an operator can restart the daemon when the GPU is ready.",
             self.cause()
         )
     }
@@ -44,24 +44,41 @@ pub(super) struct Crash {
     pub(super) pause: Option<RecoveryPause>,
 }
 
+impl Crash {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            streak: 0,
+            recent_gpu: VecDeque::new(),
+            pause: None,
+        }
+    }
+
+    fn note_gpu_exit(&mut self, now: Instant) {
+        if self.pause.is_some() {
+            return;
+        }
+        self.recent_gpu
+            .retain(|at| now.duration_since(*at) < GPU_CRASH_WINDOW);
+        self.recent_gpu.push_back(now);
+        if self.recent_gpu.len() >= GPU_CRASH_LIMIT {
+            self.pause = Some(RecoveryPause::CrashBurst);
+        }
+    }
+}
+
 impl State {
     pub(super) fn recovery_problem(&self, model: &str) -> Option<String> {
         Some(self.crashes.get(model)?.pause?.message(model))
     }
 
     pub(super) fn record_crash(&mut self, model: &str, entry: &Loaded, exit: &str) {
-        let gpu = !entry.cpu_pinned
-            && (entry.placement.gpu_layers > 0 || entry.placement.vram_bytes > 0);
+        let gpu = uses_gpu(entry.cpu_pinned, &entry.placement);
         let now = Instant::now();
         let crash = self
             .crashes
             .entry(model.to_owned())
-            .or_insert_with(|| Crash {
-                at: now,
-                streak: 0,
-                recent_gpu: VecDeque::new(),
-                pause: None,
-            });
+            .or_insert_with(|| Crash::new(now));
         crash.streak = if now.duration_since(crash.at) < CRASH_STREAK {
             crash.streak.saturating_add(1)
         } else {
@@ -70,15 +87,39 @@ impl State {
         crash.at = now;
         if !entry.cpu_pinned && device_lost(exit) {
             crash.pause = Some(RecoveryPause::DeviceLost);
-        } else if gpu && crash.pause.is_none() {
-            crash
-                .recent_gpu
-                .retain(|at| now.duration_since(*at) < GPU_CRASH_WINDOW);
-            crash.recent_gpu.push_back(now);
-            if crash.recent_gpu.len() >= GPU_CRASH_LIMIT {
-                crash.pause = Some(RecoveryPause::CrashBurst);
-            }
+        } else if gpu {
+            crash.note_gpu_exit(now);
         }
+    }
+
+    /// Publishes residency and any successful recovery as one state transition.
+    pub(super) fn publish_load(
+        &mut self,
+        id: &str,
+        call: u64,
+        mode: AcquireMode,
+        loaded: Loaded,
+        seconds: f64,
+    ) {
+        self.load_seconds.insert(id.to_owned(), seconds);
+        self.set_admitted(call, true);
+        if mode == AcquireMode::UserTest
+            && self
+                .crashes
+                .get(id)
+                .is_some_and(|crash| crash.pause.is_some())
+        {
+            self.crashes.remove(id);
+        }
+        self.loaded.insert(id.to_owned(), loaded);
+    }
+
+    pub(super) fn record_startup_exit(&mut self, model: &str) {
+        let now = Instant::now();
+        self.crashes
+            .entry(model.to_owned())
+            .or_insert_with(|| Crash::new(now))
+            .note_gpu_exit(now);
     }
 
     pub(super) fn pause_for_device_loss(&mut self, model: &str) -> String {
@@ -94,6 +135,10 @@ impl State {
         );
         pause.message(model)
     }
+}
+
+pub(super) fn uses_gpu(cpu_pinned: bool, placement: &Placement) -> bool {
+    !cpu_pinned && (placement.gpu_layers > 0 || placement.vram_bytes > 0)
 }
 
 /// Each server generation owns a distinct signal. A lease on an old one cannot pause its

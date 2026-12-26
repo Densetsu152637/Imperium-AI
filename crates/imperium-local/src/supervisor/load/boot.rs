@@ -18,7 +18,6 @@ impl Supervisor {
             drafting,
             served,
             cpu_pinned,
-            cause,
             ..
         } = *boot;
         // The prompt cache takes what the setting asks of the RAM left after the model, and
@@ -72,19 +71,6 @@ impl Supervisor {
             release_draft(&mut placement, draft.memory(served.pool_tokens, cpu_pinned));
         }
         let seconds = started.elapsed().as_secs_f64();
-        let restart = lock(&self.memory).restart_of(&model.id);
-        self.record(
-            Move::done(boot.load_action(), cause)
-                .took(seconds, placement.vram_bytes + placement.ram_bytes)
-                .detail(load_detail(
-                    model,
-                    &placement,
-                    served.pool_tokens,
-                    &draft_used,
-                    &draft_notice,
-                    restart,
-                )),
-        );
         Ok(Booted {
             server,
             placement,
@@ -93,6 +79,23 @@ impl Supervisor {
             draft_notice,
             seconds,
         })
+    }
+
+    pub(super) fn load_move(&self, boot: &Boot<'_>, booted: &Booted) -> Move {
+        let restart = lock(&self.memory).restart_of(&boot.model.id);
+        Move::done(boot.load_action(), boot.cause)
+            .took(
+                booted.seconds,
+                booted.placement.vram_bytes + booted.placement.ram_bytes,
+            )
+            .detail(load_detail(
+                boot.model,
+                &booted.placement,
+                boot.served.pool_tokens,
+                &booted.draft_used,
+                &booted.draft_notice,
+                restart,
+            ))
     }
 
     /// What `boot.model` is started with.
@@ -208,7 +211,7 @@ impl Supervisor {
             cpu_pinned,
             ..
         } = *boot;
-        let mut launched = self.launcher.launch(spec).await;
+        let mut launched = self.launch_once(spec, placement).await;
         // A runtime that does not know the model's kind refuses it the same way again. With a
         // draft it may be the draft it does not know, which the start without it below tells.
         let refused = |error: &LaunchError| {
@@ -220,22 +223,24 @@ impl Supervisor {
         if let Err(error) = &launched
             && !error.timed_out
             && !failed_device(boot, error)
+            && self.recovery_problem(&spec.model_id).is_none()
             && !refused(error)
         {
             tracing::warn!(model = %model.id, %error, "could not start the model; trying once more");
-            launched = self.launcher.launch(spec).await;
+            launched = self.launch_once(spec, placement).await;
         }
         let mut draft_dropped = false;
         if let Err(error) = &launched
             && !error.timed_out
             && !failed_device(boot, error)
+            && self.recovery_problem(&spec.model_id).is_none()
             && let Some(draft) = drafting.draft()
             && spec.draft.is_some()
         {
             let message = error.message.clone();
             tracing::warn!(model = %model.id, error = %message, draft = %draft.model.id, "could not start the model with its draft; trying without it");
             spec.draft = None;
-            launched = self.launcher.launch(spec).await;
+            launched = self.launch_once(spec, placement).await;
             if launched.is_ok() {
                 let reason = speculative::skipped(
                     &draft.model.id,
@@ -253,6 +258,7 @@ impl Supervisor {
         if let Err(error) = &launched
             && !error.timed_out
             && !failed_device(boot, error)
+            && self.recovery_problem(&spec.model_id).is_none()
             && let Some(prior) = prior
             && !prior.all_layers_on_gpu
             && (placement.all_layers_on_gpu || prior.gpu_layers < placement.gpu_layers)
@@ -264,9 +270,24 @@ impl Supervisor {
                 ram_bytes: prior.ram_bytes + cache_bytes,
                 ..prior
             };
-            launched = self.launcher.launch(spec).await;
+            launched = self.launch_once(spec, placement).await;
         }
         (launched, draft_dropped)
+    }
+
+    /// Observe each launch before the startup fallback can put it on the GPU again.
+    async fn launch_once(
+        &self,
+        spec: &LaunchSpec,
+        placement: &Placement,
+    ) -> Result<Box<dyn Server>, LaunchError> {
+        let result = self.launcher.launch(spec).await;
+        if result.as_ref().is_err_and(|error| error.unexplained_exit)
+            && uses_gpu(spec.cpu_only, placement)
+        {
+            lock(&self.state).record_startup_exit(&spec.model_id);
+        }
+        result
     }
 
     /// llama-server survives a draft it cannot use (a vocabulary that does not match, a model

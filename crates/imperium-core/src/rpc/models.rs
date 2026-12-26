@@ -181,7 +181,9 @@ impl Connection {
             // (for an endpoint) the user's credit: the user's own calls.
             ModelTest::NAME => call_later::<ModelTest, _>(c.params.take(), c.later, |params| {
                 let admitted = self.user_only_widening(false, "test a model");
-                let work = crate::onboarding::test_model(Arc::clone(&self.state), params);
+                let may_retry = !self.on_server() && self.is_the_user();
+                let work =
+                    crate::onboarding::test_model(Arc::clone(&self.state), params, may_retry);
                 async move {
                     admitted?;
                     work.await

@@ -6,6 +6,7 @@
 //! the config or the logs.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,6 +63,16 @@ async fn fake_model_server() -> (String, Received) {
             )
                 .into_response();
         }
+        if body["stream"] == true && body["messages"][0]["content"] == "lose-device" {
+            return (
+                [("content-type", "text/event-stream")],
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                    "data: {\"error\":{\"message\":\"VK_ERROR_DEVICE_LOST: runtime private detail\"}}\n\n"
+                ),
+            )
+                .into_response();
+        }
         let usage = json!({"prompt_tokens": 12, "completion_tokens": 5});
         if body["stream"] == true {
             let chunk = |delta: Value, finish: Value| {
@@ -91,6 +102,7 @@ async fn fake_model_server() -> (String, Received) {
         .into_response()
     }
     let app = Router::new()
+        .route("/health", axum::routing::get(|| async { "healthy" }))
         .route("/v1/chat/completions", post(chat))
         .with_state(Arc::clone(&received));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -100,7 +112,10 @@ async fn fake_model_server() -> (String, Received) {
 }
 
 #[derive(Debug)]
-struct FakeLauncher(String);
+struct FakeLauncher {
+    url: String,
+    launches: Arc<AtomicUsize>,
+}
 
 struct FakeServer(String);
 
@@ -112,7 +127,10 @@ impl Server for FakeServer {
 
 impl Launcher for FakeLauncher {
     fn launch<'a>(&'a self, _spec: &'a LaunchSpec) -> LaunchFuture<'a> {
-        Box::pin(async move { Ok(Box::new(FakeServer(self.0.clone())) as Box<dyn Server>) })
+        Box::pin(async move {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeServer(self.url.clone())) as Box<dyn Server>)
+        })
     }
 }
 
@@ -139,6 +157,8 @@ struct Fixture {
     state: Arc<DaemonState>,
     connection: Connection,
     received: Received,
+    launches: Arc<AtomicUsize>,
+    supervisor: Arc<Supervisor>,
     secrets: Arc<MemorySecrets>,
     next_id: i64,
     /// A place in [`PORT_RANGE`], held until the test ends.
@@ -202,14 +222,18 @@ async fn daemon(home: &Path, extra: &str) -> Fixture {
         overridden: true,
         vram_overridden: false,
     };
+    let launches = Arc::new(AtomicUsize::new(0));
     let supervisor = Supervisor::start(
         vec![tiny_model()],
         settings.runtime.llamacpp.clone(),
         Runtimes::default(),
         &hardware,
-        Arc::new(FakeLauncher(url)),
+        Arc::new(FakeLauncher {
+            url,
+            launches: Arc::clone(&launches),
+        }),
     );
-    let local = LocalRuntime::with_supervisor(supervisor, hardware);
+    let local = LocalRuntime::with_supervisor(Arc::clone(&supervisor), hardware);
     let secrets = Arc::new(MemorySecrets::new());
     imperium_config::SecretStore::store(&*secrets, &"fake-key".parse().unwrap(), "sk-hosted-key")
         .unwrap();
@@ -221,6 +245,8 @@ async fn daemon(home: &Path, extra: &str) -> Fixture {
         state,
         connection,
         received,
+        launches,
+        supervisor,
         secrets,
         next_id: 1,
         _shared: None,
@@ -295,6 +321,85 @@ fn events(body: &str) -> Vec<Value> {
         .filter_map(|event| event.strip_prefix("data: "))
         .map(|data| serde_json::from_str(data).unwrap_or_else(|_| json!(data)))
         .collect()
+}
+
+#[tokio::test]
+async fn a_stream_error_pauses_the_local_server_until_the_users_test() {
+    let home = tempfile::tempdir().unwrap();
+    let mut fixture = fixture(home.path(), "[models.local]\nenabled = true\n").await;
+    let (base, token) = fixture.enable().await;
+    let body = chat_body(
+        "llamacpp:tiny",
+        json!({"stream": true, "messages": [{"role": "user", "content": "lose-device"}]}),
+    );
+    let response = post_chat(&base, &token, &body).await;
+    assert!(response.status().is_success());
+    let payloads = events(&response.text().await.unwrap());
+    assert_eq!(payloads.len(), 2, "{payloads:?}");
+    assert_eq!(payloads[0]["choices"][0]["delta"]["content"], "Hel");
+    assert!(
+        payloads[1]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("graphics device loss")
+    );
+    assert!(!payloads[1].to_string().contains("runtime private detail"));
+
+    for _ in 0..4 {
+        let reply = post_chat(&base, &token, &body).await;
+        assert!(!reply.status().is_success());
+        assert!(reply.text().await.unwrap().contains("graphics device loss"));
+    }
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+
+    let retry = fixture
+        .call("models.test", json!({"model": "llamacpp:tiny"}))
+        .await;
+    assert_eq!(retry["ok"], true, "{retry}");
+    let models = fixture.call("models.local", json!({})).await;
+    assert!(models["models"][0].get("recovery").is_none(), "{models}");
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_server_token_can_test_an_ordinary_model_but_cannot_clear_a_pause() {
+    let home = tempfile::tempdir().unwrap();
+    let mut fixture = fixture(
+        home.path(),
+        "[models.local]\nenabled = true\n[daemon]\nserver = true\n",
+    )
+    .await;
+    fixture.connection = Connection::new(Arc::clone(&fixture.state));
+    fixture
+        .call(
+            "system.handshake",
+            json!({"client": {"name": "test", "version": "0"},
+                   "protocol": imperium_protocol::PROTOCOL_VERSION}),
+        )
+        .await;
+    let test = || json!({"model": "llamacpp:tiny"});
+    let first = fixture.call("models.test", test()).await;
+    assert_eq!(first["ok"], true, "{first}");
+    use imperium_api::LocalModels;
+    let lease = fixture
+        .supervisor
+        .acquire("tiny", "session/agent")
+        .await
+        .unwrap();
+    let problem = (lease.failure_reporter.as_ref().unwrap())("VK_ERROR_DEVICE_LOST");
+    assert!(problem.is_some());
+    drop(lease);
+
+    let retry = fixture.call("models.test", test()).await;
+    assert_eq!(retry["ok"], false, "{retry}");
+    assert!(
+        retry["message"]
+            .as_str()
+            .unwrap()
+            .contains("graphics device loss")
+    );
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+    assert!(fixture.supervisor.recovery_problem("tiny").is_some());
 }
 
 #[tokio::test]

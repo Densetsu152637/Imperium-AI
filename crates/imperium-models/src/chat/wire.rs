@@ -8,6 +8,17 @@ pub(crate) struct StreamChunk {
     choices: Vec<StreamChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
+    #[serde(default)]
+    error: serde_json::Value,
+}
+
+impl StreamChunk {
+    pub(crate) fn check_error(&self) -> Result<(), ModelError> {
+        match stream_error_detail(&self.error) {
+            Some(detail) => Err(ModelError::Stream(detail)),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +63,17 @@ pub(crate) struct CompletionChunk {
     choices: Vec<CompletionChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
+    #[serde(default)]
+    error: serde_json::Value,
+}
+
+impl CompletionChunk {
+    pub(crate) fn check_error(&self) -> Result<(), ModelError> {
+        match stream_error_detail(&self.error) {
+            Some(detail) => Err(ModelError::Stream(detail)),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

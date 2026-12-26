@@ -190,6 +190,24 @@ impl ProcessLauncher {
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<Box<dyn Server>, LaunchError> {
+        let RuntimeProgram {
+            program,
+            hooks,
+            ncm,
+        } = self.runtime_program(spec).await?;
+        let plan = self.launch_command(spec, program)?;
+        let base = format!("http://127.0.0.1:{}", plan.port);
+        let program = plan.program.clone();
+        let mut spawned = self.spawn_process(spec, plan, ncm.as_ref()).await?;
+        let ready =
+            tokio::time::timeout(LOAD_TIMEOUT, self.wait_ready(&base, &mut spawned.child)).await;
+        if let (Ok(Ok(())), Some(hooks)) = (&ready, &hooks) {
+            hooks.started(&program);
+        }
+        self.finish_start(spec, ncm, base, spawned, ready).await
+    }
+
+    async fn runtime_program(&self, spec: &LaunchSpec) -> Result<RuntimeProgram, LaunchError> {
         // An NCM model runs the approved copy of ncm-server, hashed through a handle held for
         // the server's life, from its own folder; nothing beside the binary the user named is
         // loaded.
@@ -225,6 +243,18 @@ impl ProcessLauncher {
             let present = program.is_file();
             program = hooks.ensure(program, present).await?;
         }
+        Ok(RuntimeProgram {
+            program,
+            hooks,
+            ncm,
+        })
+    }
+
+    fn launch_command(
+        &self,
+        spec: &LaunchSpec,
+        program: PathBuf,
+    ) -> Result<LaunchCommand, LaunchError> {
         let docker = (spec.backend.id() == VLLM)
             .then(|| {
                 self.docker_vllm
@@ -253,7 +283,7 @@ impl ProcessLauncher {
         // A container is named so it can be removed; its client process is what is supervised.
         // The same goes for a `vllm` inside WSL2: `wsl.exe` is what is supervised.
         let mut in_wsl = None;
-        let (program, mut args, container) = match (docker, wsl) {
+        let (program, args, container) = match (docker, wsl) {
             (Some((docker, image, scope)), _) => {
                 let name = crate::vllm_env::fresh_container_name(port);
                 let args =
@@ -277,22 +307,82 @@ impl ProcessLauncher {
                 (program, args, None)
             }
         };
-        let program = program.as_path();
+        Ok(LaunchCommand {
+            program,
+            args,
+            container,
+            in_wsl,
+            port,
+        })
+    }
+
+    async fn spawn_process(
+        &self,
+        spec: &LaunchSpec,
+        plan: LaunchCommand,
+        ncm: Option<&crate::ncm_runtime::Verified>,
+    ) -> Result<SpawnedProcess, LaunchError> {
+        let program = plan.program.as_path();
         std::fs::create_dir_all(&self.logs).map_err(|error| error.to_string())?;
         let prefix = if ncm.is_some() { "ncm" } else { "llama" };
         let log_path = self.logs.join(format!("{prefix}-{}.log", spec.model_id));
         let log = std::fs::File::create(&log_path).map_err(|error| error.to_string())?;
         // On Linux an NCM server runs from the descriptor it was hashed through, so the verified
         // file is the one that executes ([`crate::ncm_runtime::Verified::exec_path`]).
-        let exec = ncm
-            .as_ref()
-            .map_or_else(|| program.to_path_buf(), |verified| verified.exec_path());
+        let exec = ncm.map_or_else(|| program.to_path_buf(), |verified| verified.exec_path());
+        let (mut setup, args) = Self::configure_caps(spec, &plan, &exec).await?;
+        Self::configure_command(setup.command(), spec, &plan, &args, log, ncm)?;
+        let line = CommandLine::of(program, &args);
+        tracing::info!(model = %spec.model_id, argv = %line.shown, "starting the model server");
+        let mut child = setup.spawn().map_err(|error| {
+            tracing::error!(model = %spec.model_id, argv = %line.shown, %error, "the model server did not start");
+            format!("could not start {}: {error}", program.display())
+        })?;
+        // In `warn` mode a container and the WSL2 VM hold their memory outside the unit: they
+        // are polled instead, and a crossing is reported.
+        if let Some((docker, name)) = &plan.container {
+            child.poll(
+                "docker stats",
+                caps::container_reader(docker.clone(), name.clone()),
+            );
+        }
+        if plan.in_wsl.is_some() {
+            child.poll("the WSL2 VM's memory", caps::vm_reader());
+        }
+        // Written down so a daemon that dies without stopping it does not leave it running.
+        if let Some(pid) = child.id() {
+            crate::ledger::record(&self.logs, pid, child.started());
+        }
+        // From here on the container is ours to remove: by `stop`, on a failed start, or when
+        // this future is dropped (a cancelled start) or the server is.
+        let container = plan
+            .container
+            .map(|(docker, name)| ContainerGuard::new(docker, name));
+        // The same for the `vllm` inside WSL2, which can outlive the `wsl.exe` that started it.
+        let wsl = plan
+            .in_wsl
+            .map(|(wsl, distro, pattern)| WslGuard::new(wsl, distro, pattern));
+        Ok(SpawnedProcess {
+            child,
+            log_path,
+            line,
+            container,
+            wsl,
+        })
+    }
+
+    async fn configure_caps(
+        spec: &LaunchSpec,
+        plan: &LaunchCommand,
+        exec: &Path,
+    ) -> Result<(Setup, Vec<String>), LaunchError> {
+        let mut args = plan.args.clone();
         // The server starts in a cap unit of the `model` class when the daemon has caps for
         // models ([`caps`]); `enforce` mode refuses to start one it cannot cap.
         let mut setup =
-            Setup::new(&exec, &spec.model_id, spec.estimate_bytes).map_err(LaunchError::refused)?;
+            Setup::new(exec, &spec.model_id, spec.estimate_bytes).map_err(LaunchError::refused)?;
         if let Some(cap) = setup.enforced_cap() {
-            if let Some((docker, _)) = &container {
+            if let Some((docker, _)) = &plan.container {
                 if caps::runtime_enforces(docker).await {
                     args = caps::with_container_flags(args, &caps::container_flags(cap));
                 } else {
@@ -302,7 +392,7 @@ impl ProcessLauncher {
                     ));
                 }
             }
-            if let Some((wsl, distro, _)) = &in_wsl {
+            if let Some((wsl, distro, _)) = &plan.in_wsl {
                 let systemd = caps::wsl_has_systemd(wsl, distro).await;
                 let status = caps::wsl_status(systemd, caps::wsl_vm_bound_here());
                 if systemd {
@@ -313,16 +403,26 @@ impl ProcessLauncher {
                 }
             }
         }
-        let command = setup.command();
+        Ok((setup, args))
+    }
+
+    fn configure_command(
+        command: &mut Command,
+        spec: &LaunchSpec,
+        plan: &LaunchCommand,
+        args: &[String],
+        log: std::fs::File,
+        ncm: Option<&crate::ncm_runtime::Verified>,
+    ) -> Result<(), LaunchError> {
         command
-            .args(&args)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|error| error.to_string())?)
             .stderr(log)
             .kill_on_drop(true);
         #[cfg(windows)]
         {
-            if in_wsl.is_some() {
+            if plan.in_wsl.is_some() {
                 // The daemon has no console: `wsl.exe` would open one.
                 command.creation_flags(0x0800_0000);
             }
@@ -342,10 +442,10 @@ impl ProcessLauncher {
                 cfg!(windows),
             ));
         }
-        if let Some(verified) = &ncm {
+        if let Some(verified) = ncm {
             command.current_dir(&verified.dir);
-        } else if container.is_none() && in_wsl.is_none() {
-            library_path(command, program);
+        } else if plan.container.is_none() && plan.in_wsl.is_none() {
+            library_path(command, &plan.program);
         }
         if spec.backend.id() == VLLM {
             // vLLM reports usage to its maintainers unless told not to.
@@ -353,37 +453,24 @@ impl ProcessLauncher {
                 .env("VLLM_NO_USAGE_STATS", "1")
                 .env("DO_NOT_TRACK", "1");
         }
-        let line = CommandLine::of(program, &args);
-        tracing::info!(model = %spec.model_id, argv = %line.shown, "starting the model server");
-        let mut child = setup.spawn().map_err(|error| {
-            tracing::error!(model = %spec.model_id, argv = %line.shown, %error, "the model server did not start");
-            format!("could not start {}: {error}", program.display())
-        })?;
-        // In `warn` mode a container and the WSL2 VM hold their memory outside the unit: they
-        // are polled instead, and a crossing is reported.
-        if let Some((docker, name)) = &container {
-            child.poll(
-                "docker stats",
-                caps::container_reader(docker.clone(), name.clone()),
-            );
-        }
-        if in_wsl.is_some() {
-            child.poll("the WSL2 VM's memory", caps::vm_reader());
-        }
-        // Written down so a daemon that dies without stopping it does not leave it running.
-        if let Some(pid) = child.id() {
-            crate::ledger::record(&self.logs, pid, child.started());
-        }
-        // From here on the container is ours to remove: by `stop`, on a failed start, or when
-        // this future is dropped (a cancelled start) or the server is.
-        let container = container.map(|(docker, name)| ContainerGuard::new(docker, name));
-        // The same for the `vllm` inside WSL2, which can outlive the `wsl.exe` that started it.
-        let wsl_guard = in_wsl.map(|(wsl, distro, pattern)| WslGuard::new(wsl, distro, pattern));
-        let base = format!("http://127.0.0.1:{port}");
-        let ready = tokio::time::timeout(LOAD_TIMEOUT, self.wait_ready(&base, &mut child)).await;
-        if let (Ok(Ok(())), Some(hooks)) = (&ready, &hooks) {
-            hooks.started(program);
-        }
+        Ok(())
+    }
+
+    async fn finish_start(
+        &self,
+        spec: &LaunchSpec,
+        ncm: Option<crate::ncm_runtime::Verified>,
+        base: String,
+        spawned: SpawnedProcess,
+        ready: Result<Result<(), String>, tokio::time::error::Elapsed>,
+    ) -> Result<Box<dyn Server>, LaunchError> {
+        let SpawnedProcess {
+            mut child,
+            log_path,
+            line,
+            container,
+            wsl: wsl_guard,
+        } = spawned;
         match ready {
             Ok(Ok(())) => Ok(Box::new(ProcessServer {
                 container,
@@ -431,10 +518,11 @@ impl ProcessLauncher {
                     lines if lines.is_empty() => lines,
                     lines => format!("; its last output: {lines}"),
                 };
-                Err(LaunchError::exited(
-                    format!("{message}{shown}{hint}{last}; see {}", log_path.display()),
-                    cause.unwrap_or(message),
-                ))
+                let detail = format!("{message}{shown}{hint}{last}; see {}", log_path.display());
+                Err(match cause {
+                    Some(cause) => LaunchError::exited(detail, cause),
+                    None => LaunchError::unexplained_exit(detail, message),
+                })
             }
             Err(_) => {
                 tracing::error!(model = %spec.model_id, argv = %line.shown, exit_code = "none, still running", "the model server did not load the model in time");
@@ -484,6 +572,28 @@ impl ProcessLauncher {
             tokio::time::sleep(POLL).await;
         }
     }
+}
+
+struct RuntimeProgram {
+    program: PathBuf,
+    hooks: Option<Arc<dyn RuntimeHooks>>,
+    ncm: Option<crate::ncm_runtime::Verified>,
+}
+
+struct LaunchCommand {
+    program: PathBuf,
+    args: Vec<String>,
+    container: Option<(PathBuf, String)>,
+    in_wsl: Option<(PathBuf, String, String)>,
+    port: u16,
+}
+
+struct SpawnedProcess {
+    child: Process,
+    log_path: PathBuf,
+    line: CommandLine,
+    container: Option<ContainerGuard>,
+    wsl: Option<WslGuard>,
 }
 
 impl Launcher for ProcessLauncher {
@@ -597,10 +707,10 @@ pub(crate) fn library_path(command: &mut Command, server: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::server::{
         AbortOnDrop, HealthLimits, cached_tokens_in, speculating_in, watch_health,
     };
+    use super::*;
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 

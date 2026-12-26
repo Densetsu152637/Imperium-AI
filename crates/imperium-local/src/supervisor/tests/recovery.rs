@@ -130,3 +130,53 @@ async fn only_a_short_burst_of_gpu_crashes_pauses_automatic_loading() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn repeated_unexplained_startup_exits_count_each_gpu_launch() {
+    let launcher = Arc::new(FakeLauncher::default());
+    launcher.unexplained_start.store(true, Ordering::SeqCst);
+    let supervisor = supervisor(launcher.clone());
+
+    let first = supervisor.acquire("a", "session/agent").await.unwrap_err();
+    assert!(first.contains("before it was ready"), "{first}");
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+
+    expect_paused(&supervisor, "three times within one minute").await;
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 3);
+
+    launcher.unexplained_start.store(false, Ordering::SeqCst);
+    drop(
+        supervisor
+            .acquire_for_test("a", LocalRequest::default())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_launcher_errors_and_cpu_startup_exits_keep_trying() {
+    for use_gpu in [true, false] {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut hardware = hardware();
+        if use_gpu {
+            launcher.fail_all.store(true, Ordering::SeqCst);
+        } else {
+            hardware.gpus.clear();
+            hardware.ram_available_bytes = 16 * GIB;
+            launcher.unexplained_start.store(true, Ordering::SeqCst);
+        }
+        let supervisor = Supervisor::start(
+            vec![model("a", 3)],
+            settings(),
+            Runtimes::default(),
+            &hardware,
+            launcher.clone(),
+        );
+        for _ in 0..3 {
+            assert!(supervisor.acquire("a", "session/agent").await.is_err());
+        }
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 6);
+        assert!(supervisor.recovery_problem("a").is_none());
+    }
+}

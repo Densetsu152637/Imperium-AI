@@ -121,7 +121,7 @@ const sessionCreated = (ctx: NotificationContext): NotificationHandler => (param
 const modelResidency = (ctx: NotificationContext): NotificationHandler => (params) => {
   const move = params as ModelResidency;
   ctx.setResidency((all) => applyResidency(all, move, Date.now()));
-  if (move.reason === "crashed") {
+  if (move.reason === "crashed" || (move.ok && move.action === "load" && move.reason === "request")) {
     void ctx.client.call<LocalModelListResult>("models.local").then(
       (models) => {
         if (ctx.live()) ctx.setLocalModels(models);
