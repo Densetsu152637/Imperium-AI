@@ -13,7 +13,7 @@
 //! stored messages are sent as they are.
 //!
 //! A summary is a model call like the others: the budgets are asked before it, the session is
-//! charged for it, and its usage is added to the reply's, which the frame's ledger is charged.
+//! charged for it, and the compactor meter reports the call and its usage to the frame's ledger.
 //! When nothing useful can be done the request goes out whole, and the endpoint's own error ends
 //! the call.
 //!

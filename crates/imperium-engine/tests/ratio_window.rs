@@ -5,13 +5,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, Usage};
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, Priority, Usage};
 use imperium_engine::ratio::{
     ConvCall, ConvMessage, HarnessTurn, HarnessWatch, HostConfig, LastUsage, ModelEntry, RatioHost,
     SafePoints, TurnInput, chain, compile, run_turn,
 };
 use imperium_engine::{BudgetGate, BudgetVerdict};
 use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion, ModelError};
+use imperium_protocol::session::{ROOT_AGENT, SessionEvent};
 use ratio::frame::{
     Card, Context, FrameCtx, FrameKind, FrameOrigin, Ledgers, Location, Mode, Scope, Structured,
 };
@@ -710,8 +711,7 @@ fn a_summary_of_plain_messages_is_not_labelled() {
     assert!(fixture.chat(conv).unwrap().text.labels.is_empty());
 }
 
-/// Every call is charged to the session, and the replies' usage, which the frame's ledger is
-/// charged, holds the summaries' too.
+/// The session records every call, and the model reply carries its own usage.
 #[test]
 fn a_summary_counts_against_the_budgets_of_the_session_and_the_frame() {
     let charged = Arc::new(LastUsage::default());
@@ -745,11 +745,24 @@ fn a_summary_counts_against_the_budgets_of_the_session_and_the_frame() {
 fn a_failed_summary_is_charged_once_to_the_frame() {
     let charged = Arc::new(LastUsage::default());
     let sink = Arc::clone(&charged);
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&notices);
+    let emit = Arc::new(move |event| {
+        if let SessionEvent::Notice { message } = event {
+            lock(&received).push(message);
+        }
+    });
     let endpoint = Endpoint {
         fail_summary: true,
         ..Endpoint::default()
     };
-    let fixture = Fixture::with(endpoint, move |config| config.usage = Some(sink));
+    let fixture = Fixture::with(endpoint, move |config| {
+        config.usage = Some(sink);
+        let entry = config.models.pop().expect("the scripted model");
+        config
+            .models
+            .push(entry.calling_as(ROOT_AGENT, "", Priority::Interactive, emit));
+    });
     let conv = fixture.start_main(TASK);
     for n in 0..10 {
         fixture.read_file(conv, n, Labels::NONE);
@@ -790,7 +803,7 @@ pub harness turn(turn: Turn) -> Reply
     assert_eq!(fixture.client.summaries(), 1);
     assert_eq!(fixture.client.requests(false).len(), 1);
     assert!(
-        turn.notices
+        lock(&notices)
             .iter()
             .any(|notice| notice.contains("the endpoint refused the summary"))
     );
@@ -872,8 +885,8 @@ fn a_task_that_cannot_fit_ends_with_the_endpoints_error() {
     assert_eq!(fixture.client.requests(false).len(), 1);
 }
 
-/// Without a summary the conversation is sent as it is, and a failing summary is not paid for at
-/// every step.
+/// Without a summary the conversation is sent as it is. The same conversation does not
+/// immediately trigger another summary request.
 #[test]
 fn a_conversation_no_summary_was_written_for_ends_with_the_endpoints_error() {
     let endpoint = Endpoint {
