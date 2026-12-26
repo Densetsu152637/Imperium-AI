@@ -49,10 +49,7 @@ fn replay_vectors() {
         assert_eq!(
             row, expected,
             "case {}, event {}, variant {}, order {}",
-            expected["case"],
-            expected["event"],
-            expected["variant"],
-            expected["order"],
+            expected["case"], expected["event"], expected["variant"], expected["order"],
         );
     }
 }

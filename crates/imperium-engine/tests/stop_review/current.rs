@@ -33,7 +33,10 @@ pub(super) fn sha256(bytes: &[u8]) -> String {
 }
 
 fn add_package(registry: &mut MemoryRegistry, name: &str, files: &[(&str, &str)]) {
-    let package = PackageId::new(Source::User, PackageName::parse(name).expect("package name"));
+    let package = PackageId::new(
+        Source::User,
+        PackageName::parse(name).expect("package name"),
+    );
     for (name, source) in files {
         let path = RelPath::parse(name).expect("package-relative file");
         if *name == "main.ratio" {
