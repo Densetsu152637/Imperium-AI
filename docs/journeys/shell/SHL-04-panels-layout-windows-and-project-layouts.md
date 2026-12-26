@@ -37,6 +37,7 @@ Edge and error branches
 | 9 | Preset names a panel that does not exist | Skipped with a note |
 | 10 | Repo layout file malformed | "Repo layout ignored" badge with the reason |
 | 12 | Sheet open and Esc | Closes the sheet and returns focus to the opener |
+| 13 | Resources starts with a watchdog warning taller than its body | The body shows complete warning lines from the top. Scroll inside Resources to read the rest. |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |

@@ -35,7 +35,9 @@ function contentSpans(body: HTMLElement, bottom: number): Span[] {
     const style = getComputedStyle(element);
     const edged = style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 &&
       style.borderTopColor !== "rgba(0, 0, 0, 0)";
-    if (element.matches(CONTROL) || edged) record(rect, element.parentElement);
+    // A notice is flowing text inside a decorative border. Its lines and any action still
+    // count individually, even when the notice itself is taller than the visible body.
+    if (element.matches(CONTROL) || (edged && !element.matches(".notice-box"))) record(rect, element.parentElement);
   }
 
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);

@@ -1,7 +1,7 @@
 // Every open rail panel exposes useful content. If the rail overflows, bring each panel into
 // view without scrolling its own body. Compact empty states still show their items whole or omit them.
 
-import type { BudgetsResult } from "@imperium/protocol";
+import type { BudgetsResult, ResourceSnapshot } from "@imperium/protocol";
 import type { Locator, Page } from "@playwright/test";
 
 import { MODEL_TABLE, fakeLocalModels, fakeReview, localModel } from "./fake-data.ts";
@@ -11,6 +11,18 @@ import { openApp } from "./journeys/journey.ts";
 const WIDTHS = [1440, 1200, 860];
 const HEIGHTS = [900, 700];
 const GIB = 1024 ** 3;
+
+const RESOURCES: ResourceSnapshot = {
+  taken_at_ms: 0,
+  cpu: { total_percent: 12, per_core: [10, 14] },
+  memory: { ram_used_bytes: 5 * GIB, ram_total_bytes: 8 * GIB, swap_used_bytes: 0, swap_total_bytes: 0 },
+  gpus: [],
+  processes: [],
+  local_models: [],
+  endpoints: [],
+  units: [{ class: "command", name: "cargo", session_id: "s1", memory_bytes: GIB, memory_cap_bytes: 4 * GIB, processes: 3, background: true, lingering: false }],
+  watchdog_events: [],
+};
 
 test.use({ store: { layout: { environment: "env-demo", session: "s1" } } });
 
@@ -29,8 +41,8 @@ async function revealBody(body: Locator): Promise<void> {
 }
 
 /** Client rectangles include individual rendered lines, including text split over several lines. */
-function panelFit(body: Locator): Promise<{ whole: boolean; cuts: string[] }> {
-  return body.evaluate((element) => {
+function panelFit(body: Locator, usefulText?: string): Promise<{ whole: boolean; cuts: string[] }> {
+  return body.evaluate((element, usefulText) => {
     const result = { whole: false, cuts: [] as string[] };
     const rail = element.closest(".rail");
     if (!rail || element.clientHeight === 0) return result;
@@ -55,7 +67,10 @@ function panelFit(body: Locator): Promise<{ whole: boolean; cuts: string[] }> {
             (clipsY && (box.bottom <= edge.top + near || box.top >= edge.bottom - near))) return;
         const along = clipsX && (box.left < edge.left - near || box.right > edge.right + near);
         const across = clipsY && (box.top < edge.top - near || box.bottom > edge.bottom + near);
-        const cut = across || (along && (control || style.textOverflow !== "ellipsis"));
+        // The notice border can meet the scroll edge. The lines and controls inside it
+        // are checked separately, and horizontal or intermediate clips still count.
+        const noticeBorderAtBodyEdge = clip === element && control && owner.matches(".notice-box");
+        const cut = (across && !noticeBorderAtBodyEdge) || (along && (control || style.textOverflow !== "ellipsis"));
         if (!cut) continue;
         if (clip !== rail) {
           result.cuts.push(label);
@@ -73,7 +88,7 @@ function panelFit(body: Locator): Promise<{ whole: boolean; cuts: string[] }> {
       const edged = style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 && style.borderTopColor !== "rgba(0, 0, 0, 0)";
       if (control || edged) {
         const label = owner.getAttribute("aria-label") ?? (owner.textContent?.trim().slice(0, 30) || owner.tagName);
-        record(owner.getBoundingClientRect(), owner, label, true, control);
+        record(owner.getBoundingClientRect(), owner, label, true, control && usefulText === undefined);
       }
     }
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -83,10 +98,10 @@ function panelFit(body: Locator): Promise<{ whole: boolean; cuts: string[] }> {
       if (!owner || !text || !shown(owner)) continue;
       const range = document.createRange();
       range.selectNodeContents(node);
-      for (const line of range.getClientRects()) record(line, owner, text.slice(0, 30), false, true);
+      for (const line of range.getClientRects()) record(line, owner, text.slice(0, 30), false, usefulText === undefined || text === usefulText);
     }
     return result;
-  });
+  }, usefulText);
 }
 
 async function expectWholeAtEverySize(page: Page, compactStates = false): Promise<void> {
@@ -250,17 +265,7 @@ test("populated panels expose whole content at every window size", async ({ page
       exceeded: false,
     }],
   }));
-  daemon.on("system.resources", () => ({
-    taken_at_ms: 0,
-    cpu: { total_percent: 12, per_core: [10, 14] },
-    memory: { ram_used_bytes: 5 * GIB, ram_total_bytes: 8 * GIB, swap_used_bytes: 0, swap_total_bytes: 0 },
-    gpus: [],
-    processes: [],
-    local_models: [],
-    endpoints: [],
-    units: [{ class: "command", name: "cargo", session_id: "s1", memory_bytes: GIB, memory_cap_bytes: 4 * GIB, processes: 3, background: true, lingering: false }],
-    watchdog_events: [],
-  }));
+  daemon.on("system.resources", () => RESOURCES);
   daemon.on("worktrees.list", () => ({
     worktrees: [
       { path: "/work/demo", repo: "/work/demo", branch: "main", ahead: 0, behind: 0, dirty: false, bytes: 0, bytes_capped: false, main: true, owner: { kind: "external" }, environment_id: "env-demo" },
@@ -289,4 +294,28 @@ test("populated panels expose whole content at every window size", async ({ page
   const clipped = await panelFit(resources);
   expect(clipped.whole).toBe(true);
   expect(clipped.cuts).toContain("Clipped resource control");
+});
+
+test("a watchdog notice taller than the Resources body shows whole lines at rest", async ({ page, daemon }) => {
+  const message = "Low memory: the watchdog stopped a background tool after it used more than the available memory. " +
+    "The work in its session was interrupted while Imperium freed enough memory for the other running sessions. " +
+    "The tool can be started again after more memory becomes available.";
+  daemon.on("system.resources", () => ({
+    ...RESOURCES,
+    watchdog_events: [{ id: 1, at_ms: 0, message }],
+  }));
+  await page.setViewportSize({ width: 860, height: 700 });
+  await openApp(page);
+  const body = page.locator("#panel-body-resources");
+  const notice = body.getByRole("status").filter({ hasText: message });
+  await expect(notice).toBeAttached();
+  await revealBody(body);
+  expect(await notice.evaluate((element) =>
+    element.getBoundingClientRect().height > (element.closest(".panel-body")?.clientHeight ?? Infinity),
+  )).toBe(true);
+  await expect.poll(() => panelFit(body, message)).toEqual({ whole: true, cuts: [] });
+  expect(await body.evaluate((element) => ({ focused: element.matches(":focus-within"), top: element.scrollTop }))).toEqual({
+    focused: false,
+    top: 0,
+  });
 });
