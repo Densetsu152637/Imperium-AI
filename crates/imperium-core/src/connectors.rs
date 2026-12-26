@@ -357,9 +357,6 @@ pub(crate) fn save(
     if let Some(existing) = existing {
         server.sampling = existing.sampling;
         server.read_only_tools = existing.read_only_tools;
-        if params.config.limits.is_none() {
-            server.limits = existing.limits;
-        }
     }
     server.validate_limits(&params.name).map_err(invalid)?;
     // Secrets are stored first, so the saved server never refers to a secret that was refused.
@@ -384,9 +381,12 @@ pub(crate) fn save(
             crate::rpc::errors::secret_failure(&error, "could not store the secret")
         })?;
     }
-    let saved =
-        imperium_config::save_mcp_server(state.paths(), &params.name, &server, std::env::vars())
-            .map_err(set_error)?;
+    let save = if params.config.limits.is_some() {
+        imperium_config::save_mcp_server
+    } else {
+        imperium_config::save_mcp_server_preserving_limits
+    };
+    let saved = save(state.paths(), &params.name, &server, std::env::vars()).map_err(set_error)?;
     state.connector_status().forget(&params.name);
     state.connector_status().runtime.forget(&params.name);
     tracing::info!(server = %params.name, "a client saved an MCP server in the user config");

@@ -264,6 +264,7 @@ impl BrowserService {
         self.inner.close_browsers();
         let all = std::mem::take(&mut *locked(&self.inner.hosts));
         end_entries(all).await;
+        self.inner.retirements.settle().await;
     }
 
     /// Removes the profile folders nobody can be using: a throwaway one left by a daemon that
@@ -856,6 +857,36 @@ mod tests {
         // The fixtures are served from loopback.
         config.proxy.loopback_for_tests = true;
         BrowserService::new(config)
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_retirement_that_a_cancelled_shutdown_already_detached() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service("unused-browser".into(), root.path(), Bounds::default());
+        let (done, ticket) = super::super::cleanup::Ticket::pending();
+        service.inner.retirements.record(root.path(), ticket);
+        let first = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.shutdown().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !first.is_finished(),
+            "the host list is empty but retirement is outstanding"
+        );
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let second = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.shutdown().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
+        done.send(Some(true)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Prints what the browsers of a test wrote under `root` when the test fails, so that a race

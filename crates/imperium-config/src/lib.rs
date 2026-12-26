@@ -66,7 +66,8 @@ pub use marketplaces::{
     remove_marketplace, save_marketplace, set_marketplace_enabled, valid_marketplace_name,
 };
 pub use mcp_servers::{
-    MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
+    MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, save_mcp_server_preserving_limits,
+    set_mcp_server_enabled, valid_server_name,
 };
 pub use paths::{Paths, PathsError, SOCKET_DIR_ENDPOINT, SOCKET_FILE, system_machine_dir};
 pub use permissions::{

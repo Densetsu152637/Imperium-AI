@@ -12,6 +12,7 @@ import type {
   McpCatalogResult,
   McpListResult,
   McpLoginResult,
+  McpSaveParams,
   McpSaveResult,
   McpServerInfo,
   McpStatus,
@@ -127,6 +128,20 @@ export function fakeConnectors(daemon: FakeDaemon): { servers: McpServerInfo[] }
     const server = named((params as { name: string }).name);
     replace({ ...server, status: { ...server.status, state: "connected", tools: ["search_issues"], sign_in: "signed_in" } });
     return { authorization_url: "https://tracker.test/oauth/authorize" };
+  });
+  daemon.on("mcp.save", (params): McpSaveResult => {
+    const { name, config } = params as McpSaveParams;
+    const previous = named(name);
+    const limits = config.limits === undefined ? previous.config.limits : config.limits;
+    if (config.url && limits) throw new RpcFailure(INVALID_PARAMS, "local process limits need a stdio connector");
+    const saved = { ...config };
+    if (limits === undefined) delete saved.limits;
+    else saved.limits = limits;
+    return replace({
+      name,
+      config: saved,
+      status: { ...previous.status, state: "untested", error: null },
+    });
   });
   daemon.on("mcp.test", (params): McpStatus => named((params as { name: string }).name).status);
   daemon.on("mcp.set_enabled", (params) => {

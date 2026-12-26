@@ -71,7 +71,7 @@ impl McpServers {
                 let name = spec.name.clone();
                 let attempt = start(spec, auth, Arc::clone(&slot)).await;
                 if attempt.is_err() && slot.status().is_none() {
-                    slot.failed(None);
+                    slot.failed(None, None);
                 }
                 (name, attempt)
             }

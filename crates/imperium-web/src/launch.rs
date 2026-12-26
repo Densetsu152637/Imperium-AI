@@ -115,12 +115,10 @@ mod platform {
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
-    /// The browser's process: in a cap unit (the `browser` class) when the daemon has caps for
-    /// it, which stops everything it started; else the leader of a process group of its own
-    /// that its helper processes share. Dropping it kills everything it started.
+    /// The browser's owned tree. Even with caps off, the cleanup unit tracks helpers after the
+    /// leader exits, and dropping the owner stops the tree.
     pub(crate) struct Process {
         process: Supervised,
-        stopping: bool,
     }
 
     impl Process {
@@ -139,39 +137,11 @@ mod platform {
         }
 
         pub(crate) fn stop(&mut self) {
-            if !std::mem::replace(&mut self.stopping, true) {
-                self.kill_group();
-                self.process.stop();
-            }
+            self.process.stop();
         }
 
         pub(crate) fn tree_exited(&self) -> bool {
-            if !self.process.tree_exited() {
-                return false;
-            }
-            // A surviving group is never suitable for profile deletion, even if a backend's
-            // cleanup finished its bounded wait or an uncapped launcher only reaped the leader.
-            let Some(Ok(group)) = self.process.id().map(libc::pid_t::try_from) else {
-                return false;
-            };
-            // SAFETY: signal 0 only queries whether the process group is still present.
-            (unsafe { libc::killpg(group, 0) } == -1)
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        }
-
-        /// Outside a unit, the browser's helpers share its process group: a signal to it
-        /// reaches them. Only while the leader has not ended (and so not been waited for), so
-        /// its id still names it.
-        fn kill_group(&self) {
-            if self.process.in_unit() || self.process.ended().is_some() {
-                return;
-            }
-            let Some(Ok(group)) = self.process.id().map(libc::pid_t::try_from) else {
-                return;
-            };
-            // SAFETY: a plain signal to the process group this process leads; the leader has
-            // not ended, so its id still names it.
-            unsafe { libc::killpg(group, libc::SIGKILL) };
+            self.process.tree_exited()
         }
     }
 
@@ -250,10 +220,7 @@ mod platform {
                 });
             })?;
         let process = admission.recv().map_err(std::io::Error::other)??;
-        Ok(Process {
-            process,
-            stopping: false,
-        })
+        Ok(Process { process })
     }
 
     /// In the child: the browser's ends at fd 3 (it reads) and fd 4 (it writes). Each is first

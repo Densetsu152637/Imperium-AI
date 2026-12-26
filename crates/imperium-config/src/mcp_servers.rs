@@ -46,6 +46,26 @@ pub fn save_mcp_server(
     server: &McpServerSettings,
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Result<McpServerSettings, SetError> {
+    save_server(paths, name, server, env, Some(server.limits.as_ref()))
+}
+
+/// Applies a legacy connector edit while preserving the cap table held under the file lock.
+pub fn save_mcp_server_preserving_limits(
+    paths: &Paths,
+    name: &str,
+    server: &McpServerSettings,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<McpServerSettings, SetError> {
+    save_server(paths, name, server, env, None)
+}
+
+fn save_server(
+    paths: &Paths,
+    name: &str,
+    server: &McpServerSettings,
+    env: impl IntoIterator<Item = (String, String)>,
+    limits_edit: Option<Option<&NamedLimits>>,
+) -> Result<McpServerSettings, SetError> {
     check_name(name)?;
     if server.command.is_some() == server.url.is_some() {
         return Err(SetError::InvalidValue {
@@ -62,7 +82,9 @@ pub fn save_mcp_server(
     let config = edit_user_file(paths, env, |document| {
         let entry = server_table(document, name, true)?.expect("created");
         write_server(entry, server);
-        write_limits(entry, server.limits.as_ref())?;
+        if let Some(limits) = limits_edit {
+            write_limits(entry, limits)?;
+        }
         Ok(())
     })?;
     loaded(&config, name)
@@ -329,6 +351,31 @@ mod tests {
         server.url = Some("https://example.invalid".into());
         assert!(save_mcp_server(&paths, "docs", &server, []).is_err());
         assert_eq!(read(&paths), before);
+    }
+
+    #[test]
+    fn an_older_server_snapshot_cannot_overwrite_a_newer_cap_when_its_edit_omits_limits() {
+        let (_home, paths) = home();
+        let mut old = McpServerSettings {
+            command: Some("unused-fixture".into()),
+            limits: Some(NamedLimits {
+                memory_mb: Some(128),
+                processes: None,
+            }),
+            ..McpServerSettings::default()
+        };
+        save_mcp_server(&paths, "docs", &old, []).unwrap();
+        let mut newer = old.clone();
+        newer.limits.as_mut().unwrap().memory_mb = Some(256);
+        save_mcp_server(&paths, "docs", &newer, []).unwrap();
+        old.command = Some("edited-command".into());
+        let saved = save_mcp_server_preserving_limits(&paths, "docs", &old, []).unwrap();
+        assert_eq!(saved.command, old.command);
+        assert_eq!(saved.limits, newer.limits);
+        newer.limits = None;
+        save_mcp_server(&paths, "docs", &newer, []).unwrap();
+        let saved = save_mcp_server_preserving_limits(&paths, "docs", &old, []).unwrap();
+        assert!(saved.limits.is_none());
     }
 
     #[test]

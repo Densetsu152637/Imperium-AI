@@ -65,8 +65,6 @@ pub struct CapScope {
     /// The MCP server a unit of the `mcp` class runs, by name: a server's own caps are the
     /// user's setting for that name.
     pub server: Option<String>,
-    /// Inline values attached to the user's local connector configuration.
-    pub mcp_caps: McpCaps,
 }
 
 /// Optional per-field caps for a user's local MCP server.
@@ -145,6 +143,16 @@ pub struct LimitNotice {
 pub trait CapSource: Send + Sync {
     /// The caps for a unit of `class`; `None` is no unit (`limits.mode = "off"`).
     fn plan(&self, class: CapClass, scope: &CapScope) -> Option<Plan>;
+    /// The launch plan including inline caps supplied by the user's stdio connector.
+    fn plan_with_inline(
+        &self,
+        class: CapClass,
+        scope: &CapScope,
+        _inline: McpCaps,
+    ) -> Option<Plan> {
+        self.plan(class, scope)
+    }
+
     /// Whether a missing browser cap plan is an admission failure.
     fn requires_browser_unit(&self) -> bool {
         false
@@ -309,6 +317,7 @@ pub struct RunSpec<'a> {
     /// kept when it starts behind the Linux launcher, which would otherwise pass the daemon's
     /// own environment on.
     clean_env: bool,
+    mcp_caps: McpCaps,
 }
 
 impl<'a> RunSpec<'a> {
@@ -327,7 +336,15 @@ impl<'a> RunSpec<'a> {
             owner,
             confinement: None,
             clean_env: false,
+            mcp_caps: McpCaps::default(),
         }
+    }
+
+    /// Uses the inline caps set by the user's local stdio connector.
+    #[must_use]
+    pub fn with_mcp_caps(mut self, caps: McpCaps) -> Self {
+        self.mcp_caps = caps;
+        self
     }
 
     /// The command was given a cleared environment (`env_clear`); a unit keeps it so.
@@ -485,8 +502,16 @@ impl Capped {
     /// Waits until nothing of the command runs (a unit keeps what the main process left under
     /// its caps until then). A plain child has nothing left to wait for.
     pub(crate) async fn finished(&mut self) {
-        if let Kind::Unit(unit) = &mut self.kind {
-            let _ = unit.finished().await;
+        self.wait_tree().await;
+    }
+
+    async fn wait_tree(&mut self) -> bool {
+        match &mut self.kind {
+            Kind::Unit(unit) => {
+                let _ = unit.finished().await;
+                unit.tree_exited()
+            }
+            Kind::Plain(_) => true,
         }
     }
 

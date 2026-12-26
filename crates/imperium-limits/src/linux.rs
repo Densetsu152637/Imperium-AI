@@ -275,6 +275,20 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn browser_tree() -> Self {
+        Self {
+            spec: UnitSpec {
+                class: Class::Browser,
+                caps: Caps::default(),
+                session: None,
+                label: "the browser".into(),
+            },
+            cgroup: None,
+            cpu: false,
+            in_session: false,
+        }
+    }
+
     pub(crate) fn spawn(self, command: &mut Command) -> Result<(Child, Arc<UnitOs>), LimitError> {
         let child = command
             .spawn()
@@ -410,15 +424,21 @@ impl UnitOs {
             Kind::Cgroup(cgroup) => cgroup.watch().ok().and_then(crate::notify::register),
             Kind::Fallback { .. } => None,
         };
+        let leader_start = match self.kind {
+            Kind::Fallback { pgid } => proc_stat(pgid).map(|stat| stat.start),
+            Kind::Cgroup(_) => None,
+        };
         Monitor {
             os: Arc::clone(self),
             watch,
+            leader_start,
             known: HashMap::new(),
         }
     }
 }
 
 struct Stat {
+    exited: bool,
     ppid: i32,
     pgrp: i32,
     start: u64,
@@ -431,6 +451,7 @@ fn proc_stat(pid: i32) -> Option<Stat> {
     // Fields after the command name (which may hold spaces): state (field 3), ppid, pgrp, ...
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     Some(Stat {
+        exited: matches!(*fields.first()?, "Z" | "X"),
         ppid: fields.get(1)?.parse().ok()?,
         pgrp: fields.get(2)?.parse().ok()?,
         // `num_threads` is field 20 and `starttime` field 22: the 18th and 20th after the name.

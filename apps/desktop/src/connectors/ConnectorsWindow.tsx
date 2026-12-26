@@ -12,7 +12,8 @@ import { IconButton } from "../components/IconButton";
 import { EmptyState, Notice } from "@imperium/ui";
 import { Tabs, tabPanelProps } from "../components/Tabs";
 import type { DaemonClient } from "@imperium/client";
-import { userCaller } from "../daemon/userCall";
+import { readConnectorInventory, userCaller } from "../daemon/userCall";
+import { inventoryRequests } from "./inventory";
 import { AgentFilesView } from "../agentFiles/AgentFilesView";
 import { openExternal } from "../shared/openExternal";
 import { message } from "./common";
@@ -47,7 +48,15 @@ export function ConnectorsWindow({
   const [view, setView] = useState<View>({ kind: "list" });
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string | null>(null);
-  const [installed, setInstalled] = useState<McpListResult | null>(null);
+  const [inventory, setInventory] = useState<{ client: DaemonClient; value: McpListResult } | null>(null);
+  const [requests] = useState(inventoryRequests);
+  const installed = inventory && inventory.client === client ? inventory.value : null;
+  const setInstalled = (update: (current: McpListResult | null) => McpListResult | null) =>
+    setInventory((current) => {
+      if (!current || current.client !== client) return current;
+      const value = update(current.value);
+      return value ? { client: current.client, value } : null;
+    });
   const [catalog, setCatalog] = useState<McpCatalogResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [testing, setTesting] = useState<Set<string>>(new Set());
@@ -64,18 +73,26 @@ export function ConnectorsWindow({
 
   const refresh = useCallback(async () => {
     if (!client) return;
-    try {
-      setInstalled(await client.call<McpListResult>("mcp.list"));
-    } catch (failure) {
-      setError(message(failure));
-    }
-  }, [client]);
+    await requests.refresh(
+      () => readConnectorInventory(client),
+      (value) => setInventory({ client, value }),
+      (failure) => setError(message(failure)),
+    );
+  }, [client, requests]);
 
   useEffect(() => {
     if (!client) return;
+    let active = true;
     void refresh();
-    client.call<McpCatalogResult>("mcp.catalog").then(setCatalog, (failure: unknown) => setError(message(failure)));
-  }, [client, refresh]);
+    client.call<McpCatalogResult>("mcp.catalog").then(
+      (value) => { if (active) setCatalog(value); },
+      (failure: unknown) => { if (active) setError(message(failure)); },
+    );
+    return () => {
+      active = false;
+      requests.retire();
+    };
+  }, [client, refresh, requests]);
 
   // While a sign-in waits for the browser, look again every couple of seconds.
   const signingIn = installed?.servers.some((s) => s.status.sign_in === "signing_in") ?? false;

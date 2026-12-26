@@ -535,8 +535,9 @@ async fn run_command(
     // A scheduled command runs under the command caps like an agent's, with no session; in an
     // environment, under the environment's own command cap.
     let scope = imperium_tools::CapScope {
+        session: None,
         environment,
-        ..imperium_tools::CapScope::default()
+        server: None,
     };
     let spec =
         imperium_tools::RunSpec::new(imperium_tools::CapClass::Command, command, &scope, None);

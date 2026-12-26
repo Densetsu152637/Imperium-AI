@@ -185,7 +185,7 @@ pub struct Supervised {
     in_unit: bool,
     stop_requested: std::sync::atomic::AtomicBool,
     ended: tokio::sync::watch::Receiver<Option<Ended>>,
-    finished: tokio::sync::watch::Receiver<bool>,
+    finished: tokio::sync::watch::Receiver<Option<bool>>,
     stop: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
@@ -253,14 +253,14 @@ impl Supervised {
     pub fn completion(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
         let mut finished = self.finished.clone();
         async move {
-            let _ = finished.wait_for(|finished| *finished).await;
+            let _ = finished.wait_for(Option::is_some).await;
         }
     }
 
     /// Checks the unit's tree rather than just its process leader.
     #[must_use]
     pub fn tree_exited(&self) -> bool {
-        *self.finished.borrow()
+        *self.finished.borrow() == Some(true)
     }
 }
 
@@ -310,7 +310,7 @@ pub fn start_supervised(
     let id = capped.id();
     let in_unit = capped.handle().is_some();
     let (ended_tx, ended_rx) = tokio::sync::watch::channel(None);
-    let (finished_tx, finished) = tokio::sync::watch::channel(false);
+    let (finished_tx, finished) = tokio::sync::watch::channel(None);
     let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
         let (ended, stopping) = tokio::select! {
@@ -327,18 +327,18 @@ pub fn start_supervised(
         };
         let _ = ended_tx.send(Some(ended));
         // What the process left behind stays capped until it is gone, or until a stop.
-        if stopping {
-            capped.finished().await;
+        let exited = if stopping {
+            capped.wait_tree().await
         } else {
             tokio::select! {
-                () = capped.finished() => {}
+                exited = capped.wait_tree() => exited,
                 _ = stop_rx.recv() => {
                     capped.kill().await;
-                    capped.finished().await;
+                    capped.wait_tree().await
                 }
             }
-        }
-        let _ = finished_tx.send(true);
+        };
+        let _ = finished_tx.send(Some(exited));
     });
     Ok(Started {
         stdin,
@@ -353,4 +353,29 @@ pub fn start_supervised(
             stop: stop_tx,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_completed_supervision_wait_does_not_prove_tree_exit() {
+        let (_, ended) = tokio::sync::watch::channel(Some(Ended::Stopped));
+        let (confirmed, finished) = tokio::sync::watch::channel(None);
+        let (stop, _) = tokio::sync::mpsc::unbounded_channel();
+        let process = Supervised {
+            id: None,
+            in_unit: true,
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            ended,
+            finished,
+            stop,
+        };
+        confirmed.send(Some(false)).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), process.completion())
+            .await
+            .unwrap();
+        assert!(!process.tree_exited());
+    }
 }

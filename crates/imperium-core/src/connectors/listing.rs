@@ -33,10 +33,10 @@ fn inventory(state: &DaemonState, runtime: Option<&imperium_mcp::McpRuntime>) ->
                 && let Some(status) = runtime.and_then(|runtime| runtime.status(name))
             {
                 let error = status.error();
-                row.status.state = if error.is_some() {
-                    "error"
-                } else {
-                    "connected"
+                row.status.state = match status {
+                    imperium_mcp::RuntimeStatus::Starting => "untested",
+                    imperium_mcp::RuntimeStatus::Connected => "connected",
+                    _ => "error",
                 }
                 .into();
                 row.status.error = error.map(str::to_owned);

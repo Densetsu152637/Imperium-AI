@@ -97,9 +97,16 @@ impl Server {
                 ));
             }
         }
-        let (client, process) = launch(&self.spec, self.auth.clone()).await?;
+        self.runtime.begin();
+        let (client, process) = launch(&self.spec, self.auth.clone())
+            .await
+            .inspect_err(|_| {
+                self.runtime.failed(None, None);
+            })?;
+        self.runtime.starting(&client, process.as_ref());
         if let Err(error) = initialize(&client, &self.spec).await {
-            let (reason, _) = failed_start(process.as_ref(), error.to_string()).await;
+            let (reason, ended) = failed_start(process.as_ref(), error.to_string()).await;
+            self.runtime.failed(ended, process.as_ref());
             return Err(format!(
                 "MCP server {} did not restart: {reason}",
                 self.name
@@ -107,7 +114,7 @@ impl Server {
         }
         live.client = Arc::clone(&client);
         live.process = process;
-        self.runtime.connected(live.process.as_ref());
+        self.runtime.connected(&client, live.process.as_ref());
         let watch = live.process.as_ref().map(Supervised::watch);
         Ok((client, watch))
     }

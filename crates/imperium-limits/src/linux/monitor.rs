@@ -9,6 +9,7 @@ use super::*;
 pub(crate) struct Monitor {
     pub(super) os: Arc<UnitOs>,
     pub(super) watch: Option<AsyncFd<OwnedFd>>,
+    pub(super) leader_start: Option<u64>,
     /// The fallback's view of the unit: every process seen in it, with its start time. A
     /// descendant that left the group (`setsid`, `setpgid`) or outlived its parent stays tracked
     /// through it, and a reused process id (another start time) is not mistaken for it.
@@ -92,9 +93,14 @@ impl Monitor {
     /// runs, and all their descendants (by parent id).
     fn members(&mut self, pgid: i32) -> Vec<Member> {
         let table = proc_table();
+        // A new leader with this numeric id owns a new group. Previously sampled members
+        // still belong to this unit only if their birth identities match.
+        let group_matches = table
+            .get(&pgid)
+            .is_none_or(|leader| Some(leader.start) == self.leader_start);
         let mut set: HashSet<i32> = table
             .iter()
-            .filter(|(_, stat)| stat.pgrp == pgid)
+            .filter(|(_, stat)| group_matches && stat.pgrp == pgid)
             .map(|(&pid, _)| pid)
             .collect();
         for (pid, start) in &self.known {
@@ -120,6 +126,9 @@ impl Monitor {
         set.into_iter()
             .filter_map(|pid| {
                 let stat = table.get(&pid)?;
+                if stat.exited {
+                    return None;
+                }
                 Some(Member {
                     pid,
                     start: stat.start,
@@ -185,6 +194,22 @@ impl Monitor {
             Kind::Fallback { pgid } => {
                 let pgid = *pgid;
                 !self.members(pgid).is_empty()
+            }
+        }
+    }
+
+    pub(crate) fn confirmed_empty(&mut self) -> bool {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
+            Kind::Cgroup(cgroup) => {
+                cgroup
+                    .read("cgroup.events")
+                    .ok()
+                    .and_then(|events| field(&events, "populated"))
+                    == Some(0)
+            }
+            Kind::Fallback { pgid } => {
+                std::fs::read_dir("/proc").is_ok() && self.members(*pgid).is_empty()
             }
         }
     }

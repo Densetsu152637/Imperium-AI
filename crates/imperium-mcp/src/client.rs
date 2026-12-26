@@ -271,6 +271,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn stream_close_watch(&self) -> Option<Arc<AtomicBool>> {
+        match &self.transport {
+            Transport::Stream { closed, .. } => Some(Arc::clone(closed)),
+            Transport::Http(_) => None,
+        }
+    }
+
     /// Sends a request and waits for its result. Sampling requests the server makes meanwhile
     /// are refused.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {

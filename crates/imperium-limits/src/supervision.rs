@@ -11,6 +11,7 @@ use super::*;
 pub(crate) struct Shared {
     limited: Mutex<Option<(Limit, u64)>>,
     pub(crate) stopped: AtomicBool,
+    pub(super) tree_exited: AtomicBool,
     pub(crate) peak_memory: AtomicU64,
     pub(crate) peak_processes: AtomicU32,
     pub(crate) peak_tasks: AtomicU32,
@@ -124,6 +125,11 @@ pub(super) async fn supervise(
         }
     }
     monitor.kill_remaining().await;
+    #[cfg(unix)]
+    let exited = monitor.confirmed_empty();
+    #[cfg(windows)]
+    let exited = !monitor.alive();
+    shared.tree_exited.store(exited, Ordering::Release);
     let _ = finished_tx.send(Some(ending_of(shared, &os.usage(), status)));
 }
 

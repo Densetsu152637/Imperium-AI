@@ -15,7 +15,8 @@ Steps
 | 5 | Test | Row menu "More for <server>" -> "Test connection" | Status Connected with the tool list under "Tools", or Error with the message; "Needs sign-in" shows the Sign in action |
 | 6 | Sign in | Menu -> "Sign in" | "Finish signing in in your browser. If it did not open, use this address:" with "Open again", "Copy address", "Cancel"; on success the status updates |
 | 7 | Toggle | Switch "<server> enabled" | Off: badge "Off"; agents lose its tools in new sessions ("New sessions use these servers; running sessions keep the ones they started with.") |
-| 8 | Configure and remove | Menu -> "Configure" / "Remove" (confirm "Remove <server>") | Edit reopens the form; Remove deletes it (and its secrets) |
+| 8 | Configure and remove | Menu -> "Configure" / "Remove" (confirm "Remove <server>") | Edit reopens the form. Switching a capped local command to Remote URL shows that saving removes the process limits. Remove deletes the connector and its secrets. |
+| 8a | Check a capped connector | In the native desktop connected to this machine, reopen Installed after a stdio cap stop | The connector shows Error with “failed: memory limit”. The ordinary browser and remote-daemon inventories use their public status. |
 | 9 | Plugins and skills lists | Same Installed tab: sections "Plugins" ("Needs approval", enabled switch "<plugin> enabled") and "Skills" (SKILL.md files in the config folder's skills; "Withheld" until approved) and "Problems" | Items listed; hide button "Hide" for a notice |
 | 10 | Agents tab | Tab "Agents" | Agent files view (EXT-04) |
 | 11 | Trusted projects and extensions settings | Settings -> Connectors rows below the buttons | Rows from the table below |
@@ -58,4 +59,5 @@ Variants
 
 What changed
 
+- 2026-12-26 68/4b adds the local runtime error to Installed and a deliberate cap clear when switching a local command to Remote URL.
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

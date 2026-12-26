@@ -45,8 +45,11 @@ impl Capped {
         io: SpawnIo,
         container: Option<ContainerGuard>,
     ) -> Result<Self, ToolError> {
-        let plan =
-            source().and_then(|source| source.plan(spec.class, spec.scope).map(|p| (source, p)));
+        let plan = source().and_then(|source| {
+            source
+                .plan_with_inline(spec.class, spec.scope, spec.mcp_caps)
+                .map(|p| (source, p))
+        });
         let Some((source, plan)) = plan else {
             if spec.class == Class::Browser
                 && let Some(source) = source()
@@ -54,7 +57,7 @@ impl Capped {
             {
                 return Err(ToolError::Io(refuse_browser_without_plan(source.as_ref())));
             }
-            return Self::spawn_plain(command, io, container);
+            return Self::spawn_plain(command, spec.class, io, container);
         };
         Self::spawn_planned(command, spec, io, container, source, plan)
     }
@@ -160,6 +163,7 @@ impl Capped {
 
     fn spawn_plain(
         mut command: Command,
+        class: Class,
         io: SpawnIo,
         container: Option<ContainerGuard>,
     ) -> Result<Self, ToolError> {
@@ -180,6 +184,21 @@ impl Capped {
         if let Some(after) = after {
             after(&mut command);
         }
+        #[cfg(unix)]
+        if class == Class::Browser {
+            let mut unit = Unit::start_browser_tree(command)
+                .map_err(|error| ToolError::Io(error.to_string()))?;
+            return Ok(Self {
+                stdin: unit.stdin.take(),
+                stdout: unit.stdout.take(),
+                stderr: unit.stderr.take(),
+                kind: Kind::Unit(unit),
+                report: None,
+                container,
+            });
+        }
+        #[cfg(windows)]
+        let _ = class;
         // The Landlock tier's hook is still on the command here.
         #[cfg(not(windows))]
         let started = command.spawn();

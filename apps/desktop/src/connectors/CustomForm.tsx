@@ -122,6 +122,7 @@ export function CustomForm({
       allow: lines(allow),
       enabled: config?.enabled ?? true,
       timeout_s: seconds,
+      ...(config?.command && transport === "http" ? { limits: null } : {}),
       catalog: config?.catalog ?? null,
     };
     setBusy(true);
@@ -171,6 +172,9 @@ export function CustomForm({
           />
         </Field>
       </div>
+      {transport === "http" && config?.command && config.limits && (
+        <p role="status">Saving a Remote URL removes the local process limits.</p>
+      )}
       {transport === "stdio" ? (
         <>
           <Field label="Command" required error={problems.command}>

@@ -66,7 +66,7 @@ pub use adopted::{Adopted, AdoptedHandle};
 pub use registry::LiveUnit;
 
 use tokio::{
-    process::{ChildStderr, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::{mpsc, watch},
 };
 
@@ -575,7 +575,22 @@ impl UnitCommand {
         } = self;
         #[cfg(unix)]
         command.process_group(0);
-        let (mut child, os) = prepared.spawn(&mut command)?;
+        let (child, os) = prepared.spawn(&mut command)?;
+        Ok(Unit::own(child, os, Some(tracked)))
+    }
+}
+
+impl Unit {
+    /// Starts an uncapped Unix browser in its own tracked process tree.
+    /// Call inside the runtime that will supervise it throughout its lifetime.
+    #[cfg(unix)]
+    pub fn start_browser_tree(mut command: Command) -> Result<Self, LimitError> {
+        command.process_group(0);
+        let (child, os) = backend::Prepared::browser_tree().spawn(&mut command)?;
+        Ok(Self::own(child, os, None))
+    }
+
+    fn own(mut child: Child, os: Arc<backend::UnitOs>, tracked: Option<registry::Pending>) -> Self {
         let pid = child.id().unwrap_or_default();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -592,8 +607,10 @@ impl UnitCommand {
             ended_tx,
             finished_tx,
         ));
-        let background = tracked.register(&os, &stop_tx, &ended_rx, &finished_rx);
-        Ok(Unit {
+        let background = tracked.map_or_else(Arc::default, |tracked| {
+            tracked.register(&os, &stop_tx, &ended_rx, &finished_rx)
+        });
+        Unit {
             pid,
             os,
             background,
@@ -603,7 +620,7 @@ impl UnitCommand {
             stdin,
             stdout,
             stderr,
-        })
+        }
     }
 }
 
@@ -682,6 +699,12 @@ impl Unit {
     /// [`Ending::Limited`]; otherwise this is the main process's ending.
     pub async fn finished(&mut self) -> Ending {
         wait(&mut self.finished).await
+    }
+
+    /// Whether supervision positively confirmed that the owned tree is empty.
+    #[must_use]
+    pub fn tree_exited(&self) -> bool {
+        self.os.shared.tree_exited.load(Ordering::Acquire)
     }
 
     /// The unit's job (Windows).

@@ -602,6 +602,15 @@ fn name_a_real_setting(mut notice: LimitNotice) -> LimitNotice {
 
 impl imperium_tools::CapSource for LimitsState {
     fn plan(&self, class: Class, scope: &CapScope) -> Option<Plan> {
+        self.plan_with_inline(class, scope, Default::default())
+    }
+
+    fn plan_with_inline(
+        &self,
+        class: Class,
+        scope: &CapScope,
+        inline: imperium_tools::McpCaps,
+    ) -> Option<Plan> {
         let limits = self.limits.as_ref()?;
         let effective = self.effective();
         if effective.mode == LimitMode::Off {
@@ -621,8 +630,8 @@ impl imperium_tools::CapSource for LimitsState {
                     .and_then(|server| effective.servers.get(server))
                     .unwrap_or(&effective.mcp);
                 inline_mcp = imperium_config::NamedLimits {
-                    memory_mb: scope.mcp_caps.memory_mb,
-                    processes: scope.mcp_caps.processes,
+                    memory_mb: inline.memory_mb,
+                    processes: inline.processes,
                 }
                 .apply_to_mcp(fallback);
                 &inline_mcp

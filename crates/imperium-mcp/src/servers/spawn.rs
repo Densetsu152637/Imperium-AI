@@ -79,7 +79,7 @@ pub(super) async fn start(
         ));
     }
     let (client, process) = launch(&spec, auth.clone()).await?;
-    runtime.starting(process.as_ref());
+    runtime.starting(&client, process.as_ref());
     let (tools, prompts) = match initialize(&client, &spec).await {
         Ok(listed) => listed,
         Err(error) => {
@@ -99,12 +99,12 @@ pub(super) async fn start(
             if needs_sign_in {
                 runtime.needs_sign_in();
             } else {
-                runtime.failed(ended);
+                runtime.failed(ended, process.as_ref());
             }
             return Err(reason);
         }
     };
-    runtime.connected(process.as_ref());
+    runtime.connected(&client, process.as_ref());
     Ok(Server {
         runtime,
         name: spec.name.clone(),
@@ -159,11 +159,12 @@ pub(super) async fn launch(
             }
             let scope = CapScope {
                 server: Some(spec.name.clone()),
-                mcp_caps: spec.caps,
                 ..CapScope::default()
             };
             let label = format!("MCP server {}: {command}", spec.name);
-            let run = RunSpec::new(CapClass::Mcp, &label, &scope, None).with_clean_env(clean);
+            let run = RunSpec::new(CapClass::Mcp, &label, &scope, None)
+                .with_clean_env(clean)
+                .with_mcp_caps(spec.caps);
             // Nothing the server prints on stderr is read, so it goes nowhere.
             let io = SpawnIo::new(Stdio::piped(), Stdio::piped(), Stdio::null());
             let started = imperium_tools::start_supervised(process, run, io)

@@ -109,6 +109,17 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn browser_tree() -> Self {
+        Self {
+            spec: UnitSpec {
+                class: Class::Browser,
+                caps: Caps::default(),
+                session: None,
+                label: "the browser".into(),
+            },
+        }
+    }
+
     pub(crate) fn spawn(self, command: &mut Command) -> Result<(Child, Arc<UnitOs>), LimitError> {
         let child = command
             .spawn()
@@ -204,6 +215,7 @@ impl UnitOs {
     pub(crate) fn monitor(self: &Arc<Self>) -> Monitor {
         Monitor {
             os: Arc::clone(self),
+            leader_start: started(self.pgid),
             known: HashMap::new(),
         }
     }
@@ -211,6 +223,7 @@ impl UnitOs {
 
 pub(crate) struct Monitor {
     os: Arc<UnitOs>,
+    leader_start: Option<u64>,
     /// Every process seen in the unit, with its start time: a descendant that left the group
     /// (`setsid`) or outlived its parent stays tracked, and a reused id is not mistaken for it.
     known: HashMap<i32, u64>,
@@ -227,7 +240,7 @@ impl Monitor {
     /// its memory must be read, but it is not tracked across polls or signalled on its own, since
     /// a reused id could not be told from it.
     fn members(&mut self) -> Vec<(i32, Option<u64>)> {
-        let mut seeds: Vec<i32> = group_pids(self.os.pgid);
+        let mut seeds = self.original_group();
         seeds.extend(
             self.known
                 .iter()
@@ -255,6 +268,35 @@ impl Monitor {
             .filter_map(|&(pid, start)| Some((pid, start?)))
             .collect();
         members
+    }
+
+    fn replaced_leader(&self) -> bool {
+        started(self.os.pgid).is_some_and(|start| Some(start) != self.leader_start)
+    }
+
+    fn original_group(&self) -> Vec<i32> {
+        let group = group_pids(self.os.pgid);
+        if self.replaced_leader() {
+            Vec::new()
+        } else {
+            group
+        }
+    }
+
+    pub(crate) fn confirmed_empty(&mut self) -> bool {
+        if !self.members().is_empty() {
+            return false;
+        }
+        if self.replaced_leader() {
+            return true;
+        }
+        let group = self.original_group();
+        if group.is_empty() {
+            return Pid::from_raw(self.os.pgid).is_some_and(|group| {
+                rustix::process::test_kill_process_group(group) == Err(rustix::io::Errno::SRCH)
+            });
+        }
+        group.into_iter().all(gone)
     }
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
@@ -319,16 +361,13 @@ impl Monitor {
 
     /// After the leader is reaped: kills every member whose start time still matches. Darwin has
     /// no pidfd, so a reuse between the check and the signal is a residual; a process that left
-    /// the group and was reparented before a poll saw it escapes. Members with no start
-    /// time are reached through the group, whose id stays valid while any member exists.
+    /// the group and was reparented before a poll saw it escapes. Members with no readable
+    /// start time prevent exit confirmation. The reaped leader's numeric id is never signalled.
     pub(crate) async fn kill_remaining(&mut self) {
         for _ in 0..50 {
             let members = self.members();
             if members.is_empty() {
                 break;
-            }
-            if let Some(pgid) = Pid::from_raw(self.os.pgid) {
-                let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
             }
             for (pid, start) in members {
                 if let Some(start) = start {

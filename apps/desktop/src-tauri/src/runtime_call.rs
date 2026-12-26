@@ -82,6 +82,7 @@ const METHODS: [&str; 87] = [
     "models.set_config",
     "api.set",
     "api.token",
+    "mcp.list",
     "mcp.save",
     "mcp.install",
     "mcp.set_enabled",

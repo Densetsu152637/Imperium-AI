@@ -1,12 +1,13 @@
 //! Runtime snapshots. A reader observes the ending of the exact process generation it sees.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use imperium_tools::{EndWatch, Ended, Supervised};
 
 use super::ServerSpec;
-use crate::TokenSource;
+use crate::{Client, TokenSource};
 
 /// OAuth token sources and runtime observations for one session's connectors.
 #[derive(Debug)]
@@ -82,6 +83,10 @@ impl McpRuntime {
 /// Sanitized status of a connector currently used by one or more sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RuntimeStatus {
+    /// A new process is starting and has not answered initialization.
+    Starting,
+    /// The response pipe closed before the process exit was classified.
+    Closed,
     /// Startup or an established connection failed for another reason.
     Failed,
     /// An OAuth server asked for a sign-in.
@@ -98,7 +103,8 @@ impl RuntimeStatus {
     /// A stable public failure message without the process's diagnostic text.
     pub fn error(self) -> Option<&'static str> {
         match self {
-            Self::Connected => None,
+            Self::Connected | Self::Starting => None,
+            Self::Closed => Some("failed: connection closed"),
             Self::Failed => Some("failed: connection unavailable"),
             Self::NeedsSignIn => Some(super::NEEDS_SIGN_IN),
             Self::Exited => Some("failed: process exited"),
@@ -114,27 +120,61 @@ pub(crate) struct Slot(Mutex<Observation>);
 enum Observation {
     #[default]
     Pending,
-    Starting(Option<EndWatch>),
-    Connected(Option<EndWatch>),
-    Failed(RuntimeStatus),
+    Starting(Connection),
+    Connected(Connection),
+    Failed(RuntimeStatus, Option<EndWatch>),
+}
+
+#[derive(Debug, Default)]
+struct Connection {
+    ended: Option<EndWatch>,
+    closed: Option<Arc<AtomicBool>>,
+}
+
+impl Connection {
+    fn new(client: &Client, process: Option<&Supervised>) -> Self {
+        Self {
+            ended: process.map(Supervised::watch),
+            closed: client.stream_close_watch(),
+        }
+    }
+
+    fn status(&self, otherwise: RuntimeStatus) -> RuntimeStatus {
+        if let Some(ending) = ending_status(self.ended.as_ref()) {
+            return ending;
+        }
+        if self
+            .closed
+            .as_ref()
+            .is_some_and(|closed| closed.load(Ordering::SeqCst))
+        {
+            return RuntimeStatus::Closed;
+        }
+        otherwise
+    }
 }
 
 impl Slot {
-    pub(crate) fn starting(&self, process: Option<&Supervised>) {
-        self.set(Observation::Starting(process.map(Supervised::watch)));
+    pub(crate) fn begin(&self) {
+        self.set(Observation::Starting(Connection::default()));
     }
 
-    pub(crate) fn connected(&self, process: Option<&Supervised>) {
-        self.set(Observation::Connected(process.map(Supervised::watch)));
+    pub(crate) fn starting(&self, client: &Client, process: Option<&Supervised>) {
+        self.set(Observation::Starting(Connection::new(client, process)));
+    }
+
+    pub(crate) fn connected(&self, client: &Client, process: Option<&Supervised>) {
+        self.set(Observation::Connected(Connection::new(client, process)));
     }
 
     pub(crate) fn needs_sign_in(&self) {
-        self.set(Observation::Failed(RuntimeStatus::NeedsSignIn));
+        self.set(Observation::Failed(RuntimeStatus::NeedsSignIn, None));
     }
 
-    pub(crate) fn failed(&self, ending: Option<Ended>) {
+    pub(crate) fn failed(&self, ending: Option<Ended>, process: Option<&Supervised>) {
         self.set(Observation::Failed(
             ending.map_or(RuntimeStatus::Failed, ended_status),
+            process.map(Supervised::watch),
         ));
     }
 
@@ -142,11 +182,12 @@ impl Slot {
         let observation = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &*observation {
             Observation::Pending => None,
-            Observation::Starting(watch) => ending_status(watch.as_ref()),
-            Observation::Connected(watch) => {
-                ending_status(watch.as_ref()).or(Some(RuntimeStatus::Connected))
-            }
-            Observation::Failed(status) => Some(*status),
+            Observation::Starting(connection) => Some(connection.status(RuntimeStatus::Starting)),
+            Observation::Connected(connection) => Some(connection.status(RuntimeStatus::Connected)),
+            Observation::Failed(status, watch) => match ending_status(watch.as_ref()) {
+                Some(limited @ RuntimeStatus::Limited(_)) => Some(limited),
+                _ => Some(*status),
+            },
         }
     }
 
@@ -179,6 +220,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pipe_eof_never_reports_an_active_connection_while_the_process_ending_is_pending() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let slot = Slot::default();
+        slot.set(Observation::Connected(Connection {
+            ended: None,
+            closed: Some(Arc::clone(&closed)),
+        }));
+        assert_eq!(slot.status(), Some(RuntimeStatus::Connected));
+        closed.store(true, Ordering::SeqCst);
+        assert_eq!(slot.status(), Some(RuntimeStatus::Closed));
+    }
+
+    #[test]
+    fn a_failed_replacement_reports_its_own_ending() {
+        let slot = Slot::default();
+        slot.failed(
+            Some(Ended::Limited(
+                "memory limit in the first generation".into(),
+            )),
+            None,
+        );
+        assert_eq!(
+            slot.status().and_then(RuntimeStatus::error),
+            Some("failed: memory limit")
+        );
+        slot.begin();
+        assert_eq!(slot.status(), Some(RuntimeStatus::Starting));
+        slot.failed(Some(Ended::Exited(Some(1))), None);
+        assert_eq!(slot.status(), Some(RuntimeStatus::Exited));
+    }
+
+    #[test]
     fn cap_failure_is_sanitized_and_another_slot_cannot_overwrite_it() {
         let first = Arc::new(Slot::default());
         let second = Arc::new(Slot::default());
@@ -187,17 +260,18 @@ mod tests {
             "docs".into(),
             vec![Arc::downgrade(&first), Arc::downgrade(&second)],
         );
-        first.failed(Some(Ended::Limited(
-            "memory limit at a private path".into(),
-        )));
-        second.connected(None);
+        first.failed(
+            Some(Ended::Limited("memory limit at a private path".into())),
+            None,
+        );
+        second.set(Observation::Connected(Connection::default()));
         assert_eq!(
             runtime.status("docs").and_then(RuntimeStatus::error),
             Some("failed: memory limit")
         );
-        first.connected(None);
+        first.set(Observation::Connected(Connection::default()));
         assert_eq!(runtime.status("docs"), Some(RuntimeStatus::Connected));
-        first.failed(Some(Ended::Exited(Some(1))));
+        first.failed(Some(Ended::Exited(Some(1))), None);
         assert_eq!(runtime.status("docs"), Some(RuntimeStatus::Connected));
         drop(second);
         assert_eq!(runtime.status("docs"), Some(RuntimeStatus::Exited));

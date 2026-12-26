@@ -21,6 +21,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Ticket(watch::Receiver<Option<bool>>);
 
 impl Ticket {
+    #[cfg(test)]
+    pub(super) fn pending() -> (watch::Sender<Option<bool>>, Self) {
+        let (sender, receiver) = watch::channel(None);
+        (sender, Self(receiver))
+    }
+
     pub(crate) async fn wait(mut self) -> bool {
         self.0
             .wait_for(Option::is_some)
@@ -51,6 +57,12 @@ impl Retirements {
             Some(ticket) => ticket.wait().await,
             None => true,
         }
+    }
+
+    /// Drains retirement work that may already have been detached from the host list.
+    pub(super) async fn settle(&self) {
+        let tickets: Vec<_> = locked(&self.0).values().cloned().collect();
+        futures_util::future::join_all(tickets.into_iter().map(Ticket::wait)).await;
     }
 
     pub(super) async fn remove(&self, path: PathBuf) {
@@ -211,11 +223,17 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_exit_retains_the_profile() {
+    fn a_finished_backend_wait_with_a_remaining_member_retains_the_profile() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
         std::fs::create_dir(&profile).unwrap();
-        assert!(!finish_profile(&profile, true, Duration::ZERO, || false));
+        let outstanding_members = 1;
+        assert!(!finish_profile(
+            &profile,
+            true,
+            Duration::ZERO,
+            || outstanding_members == 0
+        ));
         assert!(profile.is_dir());
         assert!(finish_profile(&profile, true, Duration::ZERO, || true));
         assert!(!profile.exists());
