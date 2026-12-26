@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { restingPanelEdge, wholePanelEdge } from "../src/layout/wholePanelEdge.ts";
+import { railGrowthOffset, restingPanelEdge, wholePanelEdge } from "../src/layout/wholePanelEdge.ts";
 
 test("the resting panel edge moves above a partly shown row and earlier overlapping content", () => {
   assert.equal(wholePanelEdge(52, [{ top: 8, bottom: 24 }, { top: 44, bottom: 64 }, { top: 38, bottom: 46 }]), 38);
@@ -88,4 +88,13 @@ test("resting edge agrees with a finite reference search regardless of span orde
       }
     }
   }
+});
+
+test("releasing trim covers only newly clipped rail space", () => {
+  const rail = { top: 0, bottom: 500 };
+  assert.equal(railGrowthOffset(rail, { top: 480, bottom: 540 }, 544), 4);
+  assert.equal(railGrowthOffset(rail, { top: 450, bottom: 490 }, 508), 8);
+  assert.equal(railGrowthOffset(rail, { top: 4, bottom: 499 }, 529), 4);
+  assert.equal(railGrowthOffset(rail, { top: -4, bottom: 490 }, 529), 0);
+  assert.equal(railGrowthOffset(rail, { top: 510, bottom: 530 }, 544), 0);
 });

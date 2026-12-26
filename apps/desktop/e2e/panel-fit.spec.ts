@@ -239,7 +239,8 @@ test("an error beside an empty state is never left out: the body scrolls to it",
   await address.fill("https://example.com");
   await address.press("Enter");
   const alert = preview.getByRole("alert");
-  await expect(alert).toBeAttached();
+  await expect(alert).toBeInViewport({ ratio: 0.95 });
+  await expect(address).toBeFocused();
   // Focus elsewhere: the notice is the only copy of the error, so it is not moved outside the clip.
   await page.getByRole("banner").getByRole("button", { name: "Settings" }).focus();
   const body = page.locator("#panel-body-preview");
@@ -247,12 +248,45 @@ test("an error beside an empty state is never left out: the body scrolls to it",
   await alert.scrollIntoViewIfNeeded();
   // Most of it at once: the notice can be a little taller than a stacked panel's body, which then scrolls over it.
   await expect(alert).toBeInViewport({ ratio: 0.8 });
-  await expect.poll(() => body.evaluate((element) => {
-    const rail = element.closest(".rail")!;
-    const railBottom = rail.getBoundingClientRect().top + rail.clientTop + rail.clientHeight;
-    return element.getBoundingClientRect().bottom - railBottom;
-  })).toBeLessThanOrEqual(1);
   expect(await body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+});
+
+test("releasing a trim preserves existing rail clipping", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 860 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  await address.fill("https://example.com");
+  await address.press("Enter");
+  await expect(preview.getByRole("alert")).toBeAttached();
+  await page.getByRole("banner").getByRole("button", { name: "Settings" }).focus();
+  const body = page.locator("#panel-body-preview");
+  await body.evaluate((element) => element.scrollTo({ top: 0, behavior: "instant" }));
+  const geometry = () => body.evaluate((element) => {
+    const rail = element.closest<HTMLElement>(".rail")!;
+    const bottom = rail.getBoundingClientRect().top + rail.clientTop + rail.clientHeight;
+    return {
+      clipped: element.getBoundingClientRect().bottom - bottom,
+      height: element.clientHeight,
+      scroll: rail.scrollTop,
+      trim: Number.parseFloat(getComputedStyle(element).marginBottom),
+    };
+  });
+  await expect.poll(async () => (await geometry()).trim).toBeGreaterThan(0);
+  await body.evaluate((element) => {
+    const rail = element.closest<HTMLElement>(".rail")!;
+    const bottom = rail.getBoundingClientRect().top + rail.clientTop + rail.clientHeight;
+    rail.scrollBy({ top: element.getBoundingClientRect().bottom - bottom - 12, behavior: "instant" });
+  });
+  const before = await geometry();
+  expect(before.clipped).toBeGreaterThan(8);
+
+  await body.evaluate((element) => element.scrollTo({ top: 40, behavior: "instant" }));
+  await expect.poll(async () => (await geometry()).trim).toBe(0);
+  const after = await geometry();
+  expect(after.clipped).toBeGreaterThanOrEqual(before.clipped - 1);
+  expect(after.scroll - before.scroll).toBeGreaterThan(0);
+  expect(after.scroll - before.scroll).toBeLessThanOrEqual(after.height - before.height + 1);
 });
 
 test("Preview wraps a long invalid address in its alert", async ({ page }) => {

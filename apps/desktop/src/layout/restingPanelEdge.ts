@@ -1,6 +1,6 @@
 import { useEffect, type RefObject } from "react";
 
-import { restingPanelEdge } from "./wholePanelEdge.ts";
+import { railGrowthOffset, restingPanelEdge } from "./wholePanelEdge.ts";
 
 type Piece = { box: DOMRect; owner: Element; whole: boolean };
 const TRIM = "--panel-rest-trim";
@@ -86,19 +86,17 @@ function fitRestingEdge(body: HTMLElement): void {
   else body.style.removeProperty(TRIM);
 }
 
-/** Keep the body visible in its outer rail when starting to scroll expands its viewport. */
+/** Keep a growing body in view without moving parts of the rail that were already clipped. */
 function releaseRestingEdge(body: HTMLElement, rail: HTMLElement): void {
   if (!body.style.getPropertyValue(TRIM)) return;
-  const wasTrimmed = Number.parseFloat(getComputedStyle(body).marginBottom) > 0;
+  const trim = Number.parseFloat(getComputedStyle(body).marginBottom);
+  const before = trim > 0 ? body.getBoundingClientRect() : null;
   body.style.removeProperty(TRIM);
-  if (!wasTrimmed) return;
+  if (!before) return;
 
-  const { top, bottom } = body.getBoundingClientRect();
-  const railTop = rail.getBoundingClientRect().top + rail.clientTop;
-  const railBottom = railTop + rail.clientHeight;
-  if (top >= railTop && top < railBottom && bottom > railBottom) {
-    rail.scrollTop += Math.min(bottom - railBottom, top - railTop);
-  }
+  const top = rail.getBoundingClientRect().top + rail.clientTop;
+  const offset = railGrowthOffset({ top, bottom: top + rail.clientHeight }, before, body.getBoundingClientRect().bottom);
+  if (offset > 0) rail.scrollBy({ top: offset, behavior: "instant" });
 }
 
 /**

@@ -4,7 +4,7 @@
 // dev server reloads the page itself when files change, and Reload fetches it again.
 
 import { RotateCw } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
@@ -17,8 +17,19 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
   const sessionId = session?.summary.session_id ?? null;
   const [typed, setTyped] = useState<Record<string, Typed>>({});
   const [draft, setDraft] = useState<{ for: string | null; text: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ reason: string } | null>(null);
   const [reloads, setReloads] = useState(0);
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!error) return;
+    const alert = panel.current?.querySelector(".preview-validation");
+    const body = alert?.closest(".panel-body");
+    // A short validation error can be revealed as a unit while the field still holds focus.
+    // A longer message starts beside the field and stays available through body scrolling.
+    if (alert && body && alert.getBoundingClientRect().height <= body.clientHeight) {
+      alert.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [error]);
 
   if (!session || !sessionId) {
     return <EmptyState className="compact" title="No session open" body="Open a session to preview what it builds." />;
@@ -36,7 +47,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
     event.preventDefault();
     const checked = previewUrl(text);
     if (!checked.ok) {
-      setError(checked.reason);
+      setError({ reason: checked.reason });
       return;
     }
     setError(null);
@@ -45,7 +56,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
   };
 
   return (
-    <div className="preview">
+    <div ref={panel} className="preview">
       <form className="preview-bar" onSubmit={submit}>
         <input
           className="field"
@@ -63,7 +74,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
         {shown && <IconButton icon={RotateCw} label="Reload the preview" tooltip="Reload" onClick={() => setReloads((count) => count + 1)} />}
       </form>
       {checkedShown && !checkedShown.ok && <Notice tone="danger">{checkedShown.reason}</Notice>}
-      {error && <Notice tone="danger">{error}</Notice>}
+      {error && <Notice tone="danger" className="preview-validation">{error.reason}</Notice>}
       {agent?.command && (
         <Notice tone="info">
           Started with <code>{agent.command}</code>; it stops when the session ends.

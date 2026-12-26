@@ -40,3 +40,11 @@ export function restingPanelEdge(
   }
   return strict;
 }
+
+/** Compensate for new clipping from a growing body while keeping its already visible top. */
+export function railGrowthOffset(rail: Span, body: Span, expandedBottom: number): number {
+  if (body.top < rail.top || body.top >= rail.bottom) return 0;
+  const priorClipping = Math.max(0, body.bottom - rail.bottom);
+  const expandedClipping = Math.max(0, expandedBottom - rail.bottom);
+  return Math.max(0, Math.min(expandedClipping - priorClipping, body.top - rail.top));
+}
