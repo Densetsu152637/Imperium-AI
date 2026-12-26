@@ -3,9 +3,8 @@ use imperium_policy::permissions::{CallKind, Caller, Decision, Permissions, Refu
 use imperium_policy::permissions::{Target, decide_call, safety_floor};
 
 fn check_commands(mode: PermissionMode) {
-    let permissions =
-        Permissions::new(SharedRules::new(Vec::new()), SharedRules::new(Vec::new()))
-            .with_mode(mode);
+    let permissions = Permissions::new(SharedRules::new(Vec::new()), SharedRules::new(Vec::new()))
+        .with_mode(mode);
     let expected_floor = if mode == PermissionMode::Plan {
         Decision::Refuse(Refusal::Plan)
     } else {
@@ -32,7 +31,10 @@ fn check_commands(mode: PermissionMode) {
     ];
     for command in [use_command].into_iter().chain(binary_commands) {
         let target = Target::Command(command.into());
-        assert!(safety_floor(CallKind::Execute, &target), "{mode}: {command}");
+        assert!(
+            safety_floor(CallKind::Execute, &target),
+            "{mode}: {command}"
+        );
         assert_eq!(
             decide_call(mode, CallKind::Execute, Some(RuleAction::Allow), true),
             expected_floor,

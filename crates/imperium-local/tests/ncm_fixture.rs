@@ -22,9 +22,8 @@ const DEADLINE: Duration = Duration::from_secs(20);
 #[tokio::test]
 #[ignore = "requires the standalone ncm-server fixture built by NCM fixture CI"]
 async fn an_approved_cpu_fixture_runs_one_chat_from_the_verified_copy() {
-    let fixture = PathBuf::from(
-        std::env::var_os("IMPERIUM_TEST_NCM_FIXTURE").expect("fixture path from CI"),
-    );
+    let fixture =
+        PathBuf::from(std::env::var_os("IMPERIUM_TEST_NCM_FIXTURE").expect("fixture path from CI"));
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     fs::create_dir(&data).unwrap();
