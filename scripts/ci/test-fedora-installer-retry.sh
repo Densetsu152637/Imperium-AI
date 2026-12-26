@@ -37,9 +37,22 @@ dnf() {
         printf 'Failed to open /pkg.rpm\n' >&2
         return 31
       fi
+      if [ "$INSTALLER_TEST_SCENARIO" = local-cache-error ]; then
+        printf '%s\n' 'Failed to download packages' \
+          ' filesystem error: cannot append to package cache: Permission denied' >&2
+        return 32
+      fi
+      if [ "$INSTALLER_TEST_SCENARIO" = metadata-cache-error ]; then
+        printf '%s\n' 'Failed to download metadata (metalink: "https://example.test/metalink") for repository "fedora": Cannot open local cache: Permission denied' >&2
+        return 32
+      fi
+      if [ "$INSTALLER_TEST_SCENARIO" = metadata-once ] && [ "$(wc -l < "$INSTALLER_TEST_DIR/attempts")" -eq 1 ]; then
+        printf '%s\n' 'Failed to download metadata (metalink: "https://example.test/metalink") for repository "fedora": Cannot prepare internal mirrorlist: Curl error (7): Could not connect to server' >&2
+        return 32
+      fi
       if [[ "$INSTALLER_TEST_SCENARIO" = download-always ||
         ( "$INSTALLER_TEST_SCENARIO" = download-once && $(wc -l < "$INSTALLER_TEST_DIR/attempts") -eq 1 ) ]]; then
-        printf '%s\n' 'Failed to download packages' 'Librepo error: Cannot download dependency.rpm: All mirrors were tried' >&2
+        printf '%s\n' 'Failed to download packages' ' Librepo error: Cannot download Packages/d/dependency.rpm: All mirrors were tried' >&2
         return 32
       fi
       touch "$INSTALLER_TEST_DIR/installed"
@@ -66,6 +79,9 @@ run_case() {
 }
 
 run_case download-once 0 2 'installer PATH test passed'
-run_case download-always 32 3 'package download failed after 3 attempts'
-run_case bad-rpm 31 1 'failed outside package downloads'
+run_case download-always 32 3 'repository download failed after 3 attempts'
+run_case metadata-once 0 2 'installer PATH test passed'
+run_case bad-rpm 31 1 'failed outside repository downloads'
+run_case local-cache-error 32 1 'failed outside repository downloads'
+run_case metadata-cache-error 32 1 'failed outside repository downloads'
 printf 'Fedora installer retry tests passed\n'
