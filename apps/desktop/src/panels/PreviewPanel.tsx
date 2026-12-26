@@ -33,9 +33,23 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
   const [error, setError] = useState<{ reason: string } | null>(null);
   const [reloads, setReloads] = useState(0);
   const entry = useRef<HTMLDivElement>(null);
+  const focusFrame = useRef(0);
   useLayoutEffect(() => {
-    if (error) entry.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (error) entry.current?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
   }, [error]);
+  useLayoutEffect(() => () => cancelAnimationFrame(focusFrame.current), []);
+
+  const revealFocusedEntry = () => {
+    cancelAnimationFrame(focusFrame.current);
+    // The browser can scroll the input into a nested rail as part of focusing it. After that
+    // movement, expose the whole row, including the adjacent Show button.
+    focusFrame.current = requestAnimationFrame(() => {
+      const group = entry.current;
+      if (group?.contains(document.activeElement) && group.closest(".split-column.rail")) {
+        group.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      }
+    });
+  };
 
   if (!session || !sessionId) {
     return <EmptyState className="compact" title="No session open" body="Open a session to preview what it builds." />;
@@ -64,7 +78,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
   return (
     <div className="preview" data-validation={error ? "" : undefined}>
       <div ref={entry} className="preview-entry">
-        <form className="preview-bar" onSubmit={submit}>
+        <form className="preview-bar" onFocus={revealFocusedEntry} onSubmit={submit}>
           <input
             className="field"
             type="text"

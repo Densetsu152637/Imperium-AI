@@ -178,12 +178,31 @@ test("keyboard focus brings Preview into view in the overflowing rail", async ({
   const rail = preview.locator("xpath=../..");
   await expect.poll(() => rail.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeGreaterThan(0);
   const address = preview.getByRole("textbox", { name: "Preview address" });
-  await address.focus();
-  await expect(address).toBeInViewport({ ratio: 1 });
-  await page.keyboard.press("Tab");
   const show = preview.getByRole("button", { name: "Show", exact: true });
+  await address.focus();
+  await expect(address).toBeFocused();
+  await expect(address).toBeInViewport({ ratio: 1 });
+  await expect(show).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
   await expect(show).toBeFocused();
   await expect(show).toBeInViewport({ ratio: 1 });
+});
+
+test("Tab from Preview options exposes the whole entry row", async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 700 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  await expect(address).not.toBeInViewport({ ratio: 1 });
+  await preview.getByRole("button", { name: "Preview options" }).focus();
+  await page.keyboard.press("Tab");
+  const body = preview.locator(".panel-body");
+  if (await body.evaluate((element) => element === document.activeElement)) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(address).toBeFocused();
+  await expect(address).toBeInViewport({ ratio: 1 });
+  await expect(preview.getByRole("button", { name: "Show", exact: true })).toBeInViewport({ ratio: 1 });
 });
 
 test("an overflowing stack keeps its divider resize after reload", async ({ page }) => {

@@ -14,7 +14,7 @@ Steps
 | 4 | Sign in myself | Enter credentials on the site as the user (the walk uses a test site only) | The agent never sees the values |
 | 5 | Navigate | Type an address in "Browser address", Enter | Only http and https are accepted; else "Enter an http or https address." |
 | 6 | Give back | "Give back to agent" | The banner goes; the agent resumes using the browser |
-| 7 | Preview panel | Panel "Preview" | "No preview yet" with tool name `preview_open`; field "Preview address" (placeholder <http://localhost:5173>) and "Show" are fully visible on one row when the panel is in view, including at 860x700. Scroll the rail to reach it when needed. "Reload the preview" button; "Live preview" title when active |
+| 7 | Preview panel | Panel "Preview" | "No preview yet" with tool name `preview_open`; field "Preview address" (placeholder <http://localhost:5173>) and "Show" are fully visible on one row when the panel is in view, including at 860x700. When you Tab to the address or Show, the rail brings the entire row into view. "Reload the preview" button; "Live preview" title when active |
 | 8 | Show a local app | Type the address, "Show" | The page appears inside the panel |
 | 9 | Files preview | Open a Markdown or image file in Files (WT/SHL) | Preview of the rendered file; remote images are not loaded ("Remote image not loaded: <name> (<host>)" with "Open in browser"); links ask first (dialog "Open this address?" with Address, Host, Link text; "Open in browser" / Cancel) |
 
