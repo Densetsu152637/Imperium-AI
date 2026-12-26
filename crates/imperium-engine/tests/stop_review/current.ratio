@@ -1,0 +1,85 @@
+meta { name: "stop-review", version: "0.1.0" }
+
+import user:consul {
+  consul, Kind, Review, CriticFinding, CriticMethod, CriticSeverity, CriticConfidence,
+  CriticBasis, CriticVerdict
+}
+import "./gate.ratio" { new_gate, gate_after, GateStop }
+
+const GOAL = "Match the required boundaries."
+const WARRANT_PROMPT = "does a rule actually license"
+const DELTA_PROMPT = "given your earlier critique"
+const VERIFY_PROMPT = "careful assistant called by a program"
+
+fn obtain(baseline: Json, pointer: Str) -> Json {
+  json.get(baseline, pointer).unwrap_or(json.parse("null"))
+}
+
+fn fixed_reply(baseline: Json, pointer: Str) -> ScriptedReply {
+  { when: WARRANT_PROMPT, json: obtain(baseline, pointer) }
+}
+
+fn verify_reply(baseline: Json) -> ScriptedReply {
+  { when: VERIFY_PROMPT, json: obtain(baseline, "/verify_reply") }
+}
+
+test "the shipped review merges distinct inputs with equal wording" {
+  let baseline = eval.fixture("baseline")
+  let artifact = json.decode::<Str>(obtain(baseline, "/same_location/artifact"))
+  eval.script_model([
+    fixed_reply(baseline, "/same_location/warrant_reply"),
+    verify_reply(baseline),
+    verify_reply(baseline),
+  ])
+  let critique = consul(artifact, Kind.plan, GOAL, only: [CriticMethod.warrant])
+  assert_eq(critique.failed, [])
+  assert(critique.verdict is revise, "at least one blocker survives")
+  assert_eq(list.len(critique.findings), json.decode::<Int>(obtain(baseline, "/same_location/displayed")))
+}
+
+fn earlier() -> Review {
+  let findings: [CriticFinding] = [
+    {
+      id: "b{i}",
+      method: CriticMethod.warrant,
+      severity: CriticSeverity.acceptance_changing,
+      location: "Boundary {i}",
+      impact: "The boundary check failed.",
+      confidence: if i <= 2 { CriticConfidence.high } else { CriticConfidence.medium },
+      basis: CriticBasis.check,
+      fix_or_check: "Retest boundary {i}.",
+      sources: [],
+    }
+    for i in list.range(1, 13)
+  ]
+  {
+    verdict: CriticVerdict.revise, summary: "", findings: findings, resolved: [],
+    methods: [CriticMethod.warrant], failed: [], round: 1, improvements: [], out_of_scope: [],
+  }
+}
+
+test "the shipped review loses the thirteenth blocker before gating" {
+  let baseline = eval.fixture("baseline")
+  let prior = earlier()
+  let artifact = json.decode::<Str>(obtain(baseline, "/standing_cap/artifact"))
+  eval.script_model([
+    fixed_reply(baseline, "/standing_cap/warrant_reply"),
+    verify_reply(baseline),
+    { when: DELTA_PROMPT, json: obtain(baseline, "/standing_cap/delta_reply") },
+  ])
+  let next = consul(artifact, Kind.plan, GOAL, prior: prior, only: [CriticMethod.warrant])
+  assert_eq(next.failed, [])
+  assert(next.verdict is revise, "the third high-confidence blocker fell outside the final cap")
+  assert_eq([x.id for x in next.findings], [x.id for x in prior.findings])
+
+  eval.script_model([
+    fixed_reply(baseline, "/fixed_twelve/warrant_reply"),
+    { when: DELTA_PROMPT, json: obtain(baseline, "/fixed_twelve/delta_reply") },
+  ])
+  let fix = json.decode::<Str>(obtain(baseline, "/fixed_twelve/artifact"))
+  let final = consul(fix, Kind.plan, GOAL, prior: next, only: [CriticMethod.warrant])
+  assert_eq(final.failed, [])
+  assert(final.verdict is accept, "the dropped dissent does not reach delta review")
+  let gate = gate_after(gate_after(new_gate(), next), final)
+  assert(gate.stop is converged and not gate.open, "the shipped gate converges")
+}
