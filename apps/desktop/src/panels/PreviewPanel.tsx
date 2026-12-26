@@ -4,21 +4,38 @@
 // dev server reloads the page itself when files change, and Reload fetches it again.
 
 import { RotateCw } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
+import { useScrollStop } from "../layout/scrollStop";
 import { previewUrl, type SessionState } from "@imperium/client";
 
 /** An address the user typed, and the agent's page it replaced (a newer agent page wins). */
 type Typed = { url: string; over: string | null };
 
+function PreviewValidation({ reason }: { reason: string }) {
+  const text = useRef<HTMLDivElement>(null);
+  const scrolls = useScrollStop(text);
+  return (
+    <Notice tone="danger">
+      <div className="preview-validation-text" ref={text} tabIndex={scrolls ? 0 : undefined} role={scrolls ? "group" : undefined} aria-label={scrolls ? "Preview error text" : undefined}>
+        {reason}
+      </div>
+    </Notice>
+  );
+}
+
 export function PreviewPanel({ session }: { session: SessionState | null }) {
   const sessionId = session?.summary.session_id ?? null;
   const [typed, setTyped] = useState<Record<string, Typed>>({});
   const [draft, setDraft] = useState<{ for: string | null; text: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ reason: string } | null>(null);
   const [reloads, setReloads] = useState(0);
+  const entry = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (error) entry.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [error]);
 
   if (!session || !sessionId) {
     return <EmptyState className="compact" title="No session open" body="Open a session to preview what it builds." />;
@@ -36,7 +53,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
     event.preventDefault();
     const checked = previewUrl(text);
     if (!checked.ok) {
-      setError(checked.reason);
+      setError({ reason: checked.reason });
       return;
     }
     setError(null);
@@ -45,25 +62,27 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
   };
 
   return (
-    <div className="preview">
-      <form className="preview-bar" onSubmit={submit}>
-        <input
-          className="field"
-          type="text"
-          value={text}
-          placeholder="http://localhost:5173"
-          aria-label="Preview address"
-          spellCheck={false}
-          onChange={(event) => setDraft({ for: sessionId, text: event.target.value })}
-        />
-        <button type="submit" className="ghost small">
-          Show
-        </button>
-        {/* Reload is there once a page is shown: with nothing to reload it is absent, not disabled. */}
-        {shown && <IconButton icon={RotateCw} label="Reload the preview" tooltip="Reload" onClick={() => setReloads((count) => count + 1)} />}
-      </form>
+    <div className="preview" data-validation={error ? "" : undefined}>
+      <div ref={entry} className="preview-entry">
+        <form className="preview-bar" onSubmit={submit}>
+          <input
+            className="field"
+            type="text"
+            value={text}
+            placeholder="http://localhost:5173"
+            aria-label="Preview address"
+            spellCheck={false}
+            onChange={(event) => setDraft({ for: sessionId, text: event.target.value })}
+          />
+          <button type="submit" className="ghost small">
+            Show
+          </button>
+          {/* Reload is there once a page is shown: with nothing to reload it is absent, not disabled. */}
+          {shown && <IconButton icon={RotateCw} label="Reload the preview" tooltip="Reload" onClick={() => setReloads((count) => count + 1)} />}
+        </form>
+        {error && <PreviewValidation reason={error.reason} />}
+      </div>
       {checkedShown && !checkedShown.ok && <Notice tone="danger">{checkedShown.reason}</Notice>}
-      {error && <Notice tone="danger">{error}</Notice>}
       {agent?.command && (
         <Notice tone="info">
           Started with <code>{agent.command}</code>; it stops when the session ends.
