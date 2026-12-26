@@ -5,6 +5,7 @@ use ratio::{Loader, MemoryRegistry, PackageId, PackageName, QualifiedName, RelPa
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+const PACKAGE: &str = "stop_review";
 const BASELINE: &str = include_str!("baseline.json");
 const RATIO_REV: &str = include_str!("../../../../harnesses/RATIO_REV");
 const CONSUL: [(&str, &str); 4] = [
@@ -64,13 +65,13 @@ fn pinned_current_review_runs_the_shipped_harnesses() {
     add_package(&mut registry, "consul", &CONSUL);
     add_package(
         &mut registry,
-        "stop-review",
+        PACKAGE,
         &[
             ("main.ratio", include_str!("current.ratio")),
             ("gate.ratio", GATE),
         ],
     );
-    let name = QualifiedName::parse("user:stop-review").expect("qualified package name");
+    let name = QualifiedName::parse(&format!("user:{PACKAGE}")).expect("qualified package name");
     let standard = ratio::StdRegistry::embedded();
     let loaded = Loader::new(&registry, &standard).load(&name);
     let options = TestOptions {
@@ -83,7 +84,7 @@ fn pinned_current_review_runs_the_shipped_harnesses() {
         ..TestOptions::default()
     };
     let report = ratio::test::run(&loaded, &options).expect("run the pinned Ratio package");
-    assert_eq!(report.tests.len(), 2, "{report:#?}");
-    assert_eq!(report.passed, 2, "{report:#?}");
+    assert_eq!(report.tests.len(), 3, "{report:#?}");
+    assert_eq!(report.passed, 3, "{report:#?}");
     assert!(report.tests.iter().all(|test| test.tool_calls == 0));
 }

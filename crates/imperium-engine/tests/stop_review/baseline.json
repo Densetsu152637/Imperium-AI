@@ -66,8 +66,8 @@
       "resolved": []
     }
   },
-  "fixed_twelve": {
-    "event": "fixed-twelve",
+  "hypothetical_fix": {
+    "event": "hypothetical-fixed-twelve",
     "subject": "boundary-check",
     "artifact": "The first twelve boundary checks are fixed. Boundary thirteen uses the interior result.",
     "warrant_reply": {
@@ -76,18 +76,74 @@
     "delta_reply": {
       "findings": [],
       "resolved": [
-        "b1",
-        "b2",
-        "b3",
-        "b4",
-        "b5",
-        "b6",
-        "b7",
-        "b8",
-        "b9",
-        "b10",
-        "b11",
-        "b12"
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12"
+      ]
+    }
+  },
+  "continued_cap": {
+    "event": "continued-cap",
+    "subject": "boundary-check",
+    "artifact": "Boundary twelve uses the interior result. Boundary thirteen uses the interior result.",
+    "warrant_reply": {
+      "findings": [
+        {
+          "severity": "acceptance_changing",
+          "location": "Boundary 12",
+          "impact": "The boundary check failed.",
+          "confidence": "high",
+          "basis": "check",
+          "fix_or_check": "Retest boundary 12.",
+          "quote": "Boundary twelve uses the interior result."
+        },
+        {
+          "severity": "acceptance_changing",
+          "location": "Boundary 13",
+          "impact": "The boundary check failed.",
+          "confidence": "high",
+          "basis": "check",
+          "fix_or_check": "Retest boundary 13.",
+          "quote": "Boundary thirteen uses the interior result."
+        }
+      ]
+    },
+    "delta_reply": {
+      "findings": [],
+      "resolved": []
+    }
+  },
+  "continued_fix": {
+    "event": "continued-fix",
+    "subject": "boundary-check",
+    "artifact": "The first twelve boundary checks are fixed. Boundary thirteen uses the interior result.",
+    "warrant_reply": {
+      "findings": []
+    },
+    "delta_reply": {
+      "findings": [],
+      "resolved": [
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "r2f1"
       ]
     }
   }

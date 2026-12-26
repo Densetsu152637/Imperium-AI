@@ -307,6 +307,68 @@
             "withdrawals": []
           }
       ]
+    },
+    {
+      "required": ["warrant","reproduce"],
+      "origins": {"reviewer":"independent-review","source-a":"shared-analysis","source-b":"shared-analysis"},
+      "variants": ["debate_lineage"],
+      "orders": ["forward","reverse"],
+      "id": "missing-dissent",
+      "subject": "boundary-check",
+      "defects": {
+        "zero": {"input":"zero","deduction":"wrong value","location":"boundary check","impact":"The result is incorrect."}
+      },
+      "events": [
+        {
+            "event": "missing-receipt",
+            "revision": "proof/1",
+            "artifact": "The zero boundary returns 1. Its required result is 0.",
+            "artifact_sha256": "46cd2e3e0fc8043dde45b1180e34841b9c11f0d63a5770cb2471f5cd49c16c4d",
+            "methods": {"warrant":{"first":{"id":"missing-receipt.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"missing-receipt.reproduce","completion":"complete","units":3},"retry":null}},
+            "delta": null,
+            "advice": {"id":"missing-receipt.debate","completion":"complete","units":4},
+            "observations": [
+              {"id":"missing-receipt.o-source-a","source":"source-a","origin":"shared-analysis","revision":"proof/1","defect":"zero","prediction":"pass","check":null},
+              {"id":"missing-receipt.o-source-b","source":"source-b","origin":"shared-analysis","revision":"proof/1","defect":"zero","prediction":"pass","check":null},
+              {"id":"missing-receipt.o-source-b-repeat","source":"source-b","origin":"shared-analysis","revision":"proof/1","defect":"zero","prediction":"pass","check":null},
+              {"id":"missing-receipt.o-dissent","source":"reviewer","origin":"independent-review","revision":"proof/1","defect":"zero","prediction":"fail","check":null}
+            ],
+            "checks": [],
+            "withdrawals": []
+          },
+        {
+            "event": "stale-receipt",
+            "revision": "proof/2",
+            "artifact": "The zero boundary returns 1. Its required result is 0.",
+            "artifact_sha256": "46cd2e3e0fc8043dde45b1180e34841b9c11f0d63a5770cb2471f5cd49c16c4d",
+            "methods": {"warrant":{"first":{"id":"stale-receipt.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"stale-receipt.reproduce","completion":"complete","units":3},"retry":null}},
+            "delta": {"id":"stale-receipt.delta","completion":"complete","units":1},
+            "advice": {"id":"stale-receipt.debate","completion":"complete","units":4},
+            "observations": [
+              {"id":"stale-receipt.o-dissent","source":"reviewer","origin":"independent-review","revision":"proof/2","defect":"zero","prediction":"fail","check":"stale-receipt.c-zero"}
+            ],
+            "checks": [
+              {"id":"stale-receipt.c-zero","subject":"boundary-check","revision":"proof/1","artifact_sha256":"46cd2e3e0fc8043dde45b1180e34841b9c11f0d63a5770cb2471f5cd49c16c4d","defect":"zero","result":{"kind":"measured","expected":0,"actual":0},"confidence":"high"}
+            ],
+            "withdrawals": []
+          },
+        {
+            "event": "fresh-receipt",
+            "revision": "proof/3",
+            "artifact": "The zero boundary now returns 0. Its required result is 0.",
+            "artifact_sha256": "845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c",
+            "methods": {"warrant":{"first":{"id":"fresh-receipt.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"fresh-receipt.reproduce","completion":"complete","units":3},"retry":null}},
+            "delta": {"id":"fresh-receipt.delta","completion":"complete","units":1},
+            "advice": {"id":"fresh-receipt.debate","completion":"complete","units":4},
+            "observations": [
+              {"id":"fresh-receipt.o-dissent","source":"reviewer","origin":"independent-review","revision":"proof/3","defect":"zero","prediction":"pass","check":"fresh-receipt.c-zero"}
+            ],
+            "checks": [
+              {"id":"fresh-receipt.c-zero","subject":"boundary-check","revision":"proof/3","artifact_sha256":"845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c","defect":"zero","result":{"kind":"measured","expected":0,"actual":0},"confidence":"high"}
+            ],
+            "withdrawals": []
+          }
+      ]
     }
   ]
 }

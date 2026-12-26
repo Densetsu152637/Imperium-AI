@@ -101,6 +101,9 @@ fn disposition(case: &Case, event: &Event, observation: &Observation) -> &'stati
             _ => "invalid_binding",
         };
     }
+    if observation.prediction == Prediction::Fail {
+        return "missing_receipt";
+    }
     if authenticated_origin(case, observation).is_some() {
         "reported"
     } else {
@@ -117,7 +120,7 @@ fn capture<'a>(ledger: &mut Ledger<'a>, case: &Case, event: &'a Event, order: Or
         let disposition = disposition(case, event, observation);
         if matches!(
             disposition,
-            "invalid_binding" | "unknown_identity" | "lost_evidence"
+            "invalid_binding" | "unknown_identity" | "lost_evidence" | "missing_receipt"
         ) {
             ledger.uncertain.insert(&observation.defect);
         }
