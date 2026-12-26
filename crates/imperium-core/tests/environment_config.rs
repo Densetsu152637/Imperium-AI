@@ -81,8 +81,7 @@ fn write(path: &Path, text: &str) {
 /// Sends one message to a session and returns what its tools answered, `(ok, output)` each.
 async fn run_turn(state: &Arc<DaemonState>, session_id: &str) -> Vec<(bool, String)> {
     let session = state.session(session_id).unwrap();
-    let results = common::events::tool_results(&session, "go").await;
-    results
+    common::events::tool_results(&session, "go").await
 }
 
 fn quoted(path: &Path) -> String {

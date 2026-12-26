@@ -44,8 +44,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 /// Runs one turn and returns each tool call's (ok, output).
 async fn turn(state: &Arc<DaemonState>, session_id: &str) -> Vec<(bool, String)> {
     let session = state.session(session_id).unwrap();
-    let results = common::events::tool_results(&session, "look at the worktrees").await;
-    results
+    common::events::tool_results(&session, "look at the worktrees").await
 }
 
 #[tokio::test]
