@@ -24,9 +24,19 @@ export function restingPanelEdge(
   useful: Span[] = atoms,
 ): number {
   const fits = (atom: Span, edge: number) => atom.top >= top && atom.bottom <= edge;
+  const leavesUsefulContent = (edge: number) => useful.some((atom) => fits(atom, edge));
   const strict = wholePanelEdge(bottom, [...atoms, ...boxes]);
-  if (useful.some((atom) => fits(atom, strict))) return strict;
-  const content = wholePanelEdge(bottom, atoms);
-  const atomicBoxes = boxes.filter((box) => !box.contents.some((atom) => fits(atom, content)));
-  return wholePanelEdge(content, atomicBoxes);
+  if (leavesUsefulContent(strict)) return strict;
+
+  let edge = wholePanelEdge(bottom, atoms);
+  while (leavesUsefulContent(edge)) {
+    const blocking = boxes.filter((box) =>
+      box.top < edge && edge < box.bottom && !box.contents.some((atom) => fits(atom, edge)),
+    );
+    if (!blocking.length) return edge;
+    // Move above the blocking boxes. If another box loses its fitting descendant, the next
+    // pass treats it as blocking too. Keep every atomic span in each pass.
+    edge = wholePanelEdge(edge, [...atoms, ...blocking]);
+  }
+  return strict;
 }
