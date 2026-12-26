@@ -103,11 +103,18 @@ account, run **Install CLI** in Terminal and confirm the displayed app and profi
 /usr/bin/perl "/Applications/Imperium.app/Contents/Resources/cli/cli-path.pl" install "${ZDOTDIR:-$HOME}/.zlogin"
 ```
 
-Open a new login shell and run `imperium --version`. The helper adds one marked block to the zsh
-login profile, after its existing PATH entries. An existing `imperium` command earlier on PATH
-keeps precedence. Updates at the same app location use the new bundled CLI automatically.
+Open a new login shell. Run `command -v imperium` and check that it finds the launcher shown by
+Install CLI, then run `imperium --version`. The helper adds one marked block at the end of the
+zsh login profile. An existing `imperium` command earlier on PATH keeps precedence. Updates at
+the same app location use the new bundled CLI automatically.
 
-For a different app location, use its absolute path in the command. For Bash login shells, use
+If your profile returns before reaching the block, move the entire block, including the two
+preceding line breaks, to a point after your other PATH assignments and before the return.
+Keep the marked lines intact so Remove CLI can recognize them. Open a new login shell and
+check `command -v imperium` again.
+
+For a different app location, including an external drive, use its absolute path in the command.
+Copy the app out of the mounted disk image before running Install CLI. For Bash login shells, use
 the first existing file among `$HOME/.bash_profile`, `$HOME/.bash_login` and `$HOME/.profile` as the
 last argument. Use `$HOME/.bash_profile` if all three are absent.
 

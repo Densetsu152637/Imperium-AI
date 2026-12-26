@@ -167,6 +167,81 @@ fi
 [[ -L "$profile" ]] || fail 'the profile symlink was replaced'
 cmp "$fixture/ambiguous-profile" "$fixture/profile-target"
 
+# A leading return prevents the marked block from running. The helper reports the file edit,
+# and the documented relocation restores resolution without changing the return.
+rm "$profile"
+printf '%s\n' 'export PATH="$HOME/prior bin:$PATH"' 'return 0' > "$profile"
+cp "$profile" "$fixture/early-return-profile"
+out=$(approve install "$profile")
+[[ $out == *'Added the Imperium CLI entry'* && $out == *'command -v imperium to verify'* ]] \
+  || fail 'setup must report the edit and request verification'
+assert_missing login_zsh
+/usr/bin/perl -e '
+  local $/;
+  my $bytes = <>;
+  my ($prefix, $return, $block) = $bytes =~ /\A(.*?\n)(return 0\n)(.+)\z/s;
+  die "invalid early-return test profile\n" unless defined $block;
+  print $prefix, $block, $return;
+' "$profile" > "$fixture/relocated-profile"
+cat "$fixture/relocated-profile" > "$profile"
+[[ $(login_zsh 'command -v imperium') == "$launcher" ]] || fail 'the relocated block was not reached'
+approve install "$profile"
+cmp "$fixture/relocated-profile" "$profile"
+approve remove "$profile"
+cmp "$fixture/early-return-profile" "$profile"
+assert_missing login_zsh
+
+# A successful setup remains removable at the exact read limit. One extra byte must be
+# rejected before the helper can write anything.
+large_profile="$test_home/.profile"
+profile_limit=$((1024 * 1024))
+block_size=$(($(wc -c < "$fixture/installed-profile") - $(wc -c < "$fixture/original-profile")))
+/usr/bin/perl -e 'print "#", " " x ($ARGV[0] - 2), "\n"' "$((profile_limit - block_size))" > "$large_profile"
+cp "$large_profile" "$fixture/large-profile"
+approve install "$large_profile"
+[[ $(wc -c < "$large_profile") -eq $profile_limit ]] || fail 'wrong profile boundary size'
+approve install "$large_profile"
+approve remove "$large_profile"
+cmp "$fixture/large-profile" "$large_profile"
+printf ' ' >> "$large_profile"
+cp "$large_profile" "$fixture/over-limit-profile"
+if out=$(approve install "$large_profile" 2>&1); then
+  fail 'setup accepted a block that would exceed the profile limit'
+fi
+[[ $out == *'would put'*'over 1048576 bytes'* ]] || fail "unexpected profile limit error: $out"
+cmp "$fixture/over-limit-profile" "$large_profile"
+
+# Check the same property-list query used by the helper with synthetic mount information.
+# An external volume with a similar prefix is not part of the installer image.
+cat > "$fixture/mount-info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>images</key><array><dict>
+    <key>system-entities</key><array>
+      <dict><key>dev-entry</key><string>/dev/disk42</string></dict>
+      <dict><key>mount-point</key><string>/Volumes/Installer's &amp; Data</string></dict>
+    </array>
+  </dict></array>
+</dict>
+</plist>
+PLIST
+for image_kind in inside outside; do
+  mount="/Volumes/Installer's & Data"
+  expected=true
+  if [[ $image_kind == outside ]]; then
+    mount="$mount Archive"
+    expected=false
+  fi
+  query=$(clean_env /usr/bin/perl -e '
+    my ($helper, $directory) = @ARGV;
+    do $helper or die($@ || $!);
+    print disk_image_query($directory);
+  ' "$helper" "$mount/Imperium.app/Contents/Resources/cli")
+  result=$(/usr/bin/xmllint --nonet --xpath "$query" "$fixture/mount-info.plist")
+  [[ $result == "$expected" ]] || fail "wrong image classification for $mount: $result"
+done
+
 # Bash reads its first login profile. A new profile is removed completely when untouched.
 bash_profile="$test_home/.bash_profile"
 assert_missing login_bash

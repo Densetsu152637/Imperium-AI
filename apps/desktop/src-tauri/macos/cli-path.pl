@@ -147,6 +147,32 @@ sub owned_block {
         . "Review the marked lines before changing the profile.\n";
 }
 
+# Compare the installed directory against mount points reported by hdiutil. A component
+# boundary keeps /Volumes/Installer Archive distinct from /Volumes/Installer.
+sub disk_image_query {
+    my ($directory) = @_;
+    my @parts = split /'/, $directory, -1;
+    my $quoted = "'" . join(q{',"'",'}, @parts) . "'";
+    $quoted = "concat($quoted)" if @parts > 1;
+    return 'boolean(/plist/dict/key[.="images"]/following-sibling::*[1][self::array]'
+        . '/dict/key[.="system-entities"]/following-sibling::*[1][self::array]'
+        . '/dict/key[.="mount-point"]/following-sibling::*[1][self::string'
+        . " and starts-with($quoted, concat(., '/'))])";
+}
+
+sub is_on_disk_image {
+    my ($directory) = @_;
+    my $query = disk_image_query($directory);
+    my $command = '/usr/bin/hdiutil info -plist | /usr/bin/xmllint --nonet --xpath "$1" -';
+    local $ENV{BASH_ENV};
+    open(my $listing, '-|', '/bin/bash', '-o', 'pipefail', '-c', $command, 'cli-path', $query)
+        or die "Cannot check whether the app is on a disk image: $!\n";
+    my $result = <$listing>;
+    die "Cannot check whether the app is on a disk image. Retry after checking mounted volumes.\n"
+        unless close($listing) && defined($result) && $result =~ /\A(?:true|false)\s*\z/;
+    return $result =~ /\Atrue/;
+}
+
 sub report_earlier_command {
     my ($bin_dir) = @_;
     for my $dir (split /:/, $ENV{PATH} // '', -1) {
@@ -157,6 +183,13 @@ sub report_earlier_command {
             return;
         }
     }
+}
+
+sub report_install_check {
+    my ($bin_dir) = @_;
+    print "Open a new login shell and run command -v imperium to verify that it finds:\n"
+        . "$bin_dir/imperium\n";
+    report_earlier_command($bin_dir);
 }
 
 sub main {
@@ -171,7 +204,7 @@ sub main {
     die "The app path contains a colon, which cannot be escaped in PATH.\n" if $bin_dir =~ /:/;
     if ($action eq 'install') {
         die "Copy Imperium.app from the disk image to its installed location first.\n"
-            if $helper_dir =~ m{\A/Volumes/};
+            if is_on_disk_image($helper_dir);
         my $sidecars = dirname(dirname($helper_dir)) . '/MacOS';
         die "The installed Imperium app is missing its CLI launcher, CLI or daemon.\n"
             unless -x "$bin_dir/imperium" && -x "$sidecars/imperium" && -x "$sidecars/imperium-core";
@@ -182,13 +215,20 @@ sub main {
     my $block = profile_block($bin_dir);
     my $owned = owned_block($profile, $bytes, $block);
     if ($action eq 'install' && defined $owned) {
-        print "Imperium CLI is already enabled in $profile.\n";
-        report_earlier_command($bin_dir);
+        print "The Imperium CLI entry is already present in $profile.\n";
+        report_install_check($bin_dir);
         return;
     }
     if ($action eq 'remove' && !defined $owned) {
         print "No Imperium CLI entry in $profile.\n";
         return;
+    }
+
+    if ($action eq 'install') {
+        $block =~ s/^(\n\n[^\n]*\n)/$1 . CREATE_MARKER/e unless defined $before;
+        my $limit = MAX_PROFILE_BYTES;
+        die "The Imperium CLI entry would put $profile over $limit bytes. Choose a smaller login profile.\n"
+            if length($bytes) + length($block) > $limit;
     }
 
     my $label = $action eq 'install' ? 'Install CLI' : 'Remove CLI';
@@ -201,10 +241,9 @@ sub main {
     }
 
     if ($action eq 'install') {
-        $block =~ s/^(\n\n[^\n]*\n)/$1 . CREATE_MARKER/e unless defined $before;
         save_profile($profile, $before, $bytes . $block);
-        print "Imperium CLI enabled. Open a new login shell and run imperium --version.\n";
-        report_earlier_command($bin_dir);
+        print "Added the Imperium CLI entry to $profile.\n";
+        report_install_check($bin_dir);
     } else {
         my $offset = index($bytes, $owned);
         my $prefix = substr($bytes, 0, $offset);
@@ -220,4 +259,5 @@ sub main {
     }
 }
 
-main();
+main() unless caller;
+1;

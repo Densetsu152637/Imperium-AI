@@ -27,6 +27,7 @@ Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | SmartScreen / Gatekeeper warning | Documented in the README (record whether it is) |
 | 1a | Setup declined, profile is a symlink, or the marked entry has been edited | The helper leaves the profile alone. Review the reported profile and rerun setup when ready. |
+| 1a | The profile returns before reaching the block | Install CLI reports the profile edit. Follow the [README recovery steps](../../../README.md#enable-the-cli-on-macos) and check `command -v imperium` in a new login shell. |
 | 3 | PATH does not include the CLI | Expected for the AppImage and for macOS before Install CLI. A new shell after an NSIS (`-setup.exe`), default per-machine MSI, `.deb` or `.rpm` install finds `imperium`. |
 | 3 | Another `imperium` comes first on PATH | The original command keeps precedence. Check the resolved path with `command -v imperium` on macOS. |
 | 9 | Imperium.app is already in the Trash | The CLI directory is skipped in new shells. Remove the marked block from the profile as described in the [README](../../../README.md#enable-the-cli-on-macos). |
