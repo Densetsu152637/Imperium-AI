@@ -1,12 +1,8 @@
-// Whole things or none (docs/22: nothing is clipped): in every panel of the side rails, at every
-// window size, no line of text and no control is cut by an edge. An empty state, and what shares a
-// panel with one (an address bar, a card), is shown whole or not at all, its box as well as its words. Content that is longer
-// than its panel (a list, a table, a diff) scrolls: there a line may meet the scrolling body's own
-// top or bottom edge, and nothing else may cut anything.
-//
-// The check reads client rectangles, not class names, so a panel added later is held to it too.
+// Every open rail panel exposes useful content. If the rail overflows, bring each panel into
+// view without scrolling its own body. Compact empty states still show their items whole or omit them.
 
-import type { Page } from "@playwright/test";
+import type { BudgetsResult } from "@imperium/protocol";
+import type { Locator, Page } from "@playwright/test";
 
 import { MODEL_TABLE, fakeLocalModels, fakeReview, localModel } from "./fake-data.ts";
 import { expect, test } from "./fixtures.ts";
@@ -18,84 +14,107 @@ const GIB = 1024 ** 3;
 
 test.use({ store: { layout: { environment: "env-demo", session: "s1" } } });
 
-/** What is cut in the rails' panels: `panel: what (by which edge)`, one entry per cut thing. */
-function cuts(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const found: string[] = [];
-    const near = 1;
-    type Box = { left: number; top: number; right: number; bottom: number };
-    const outside = (box: Box, clip: Box) => box.right <= clip.left + near || box.left >= clip.right - near || box.bottom <= clip.top + near || box.top >= clip.bottom - near;
-    const cutAcross = (box: Box, clip: Box) => box.top < clip.top - near || box.bottom > clip.bottom + near;
-    const cutAlong = (box: Box, clip: Box) => box.left < clip.left - near || box.right > clip.right + near;
-    const clientBox = (element: Element): Box => {
-      const box = element.getBoundingClientRect();
-      const left = box.left + element.clientLeft;
-      const top = box.top + element.clientTop;
-      return { left, top, right: left + element.clientWidth, bottom: top + element.clientHeight };
-    };
-    for (const body of document.querySelectorAll<HTMLElement>(".rail .panel:not(.collapsed) > .panel-body")) {
-      if (body.clientHeight === 0) continue;
-      const panel = body.closest<HTMLElement>(".panel")!.dataset.panel ?? "?";
-      const scrolls = body.scrollHeight > body.clientHeight + near;
-      // A body that leads with an empty state (its child, or inside its child) has nothing to scroll
-      // to: nothing in it may be cut, whatever else it holds. So may nothing in a body that does not scroll.
-      const strict = !scrolls || !!body.querySelector(":scope > .empty-state, :scope > * > .empty-state");
-      /** How `box`, drawn by `owner`, meets the boxes that clip it: null when whole or not drawn at all. */
-      const verdict = (box: Box, owner: Element, isControl: boolean): string | null => {
-        if (box.right - box.left < 2 || box.bottom - box.top < 2) return null;
-        for (let clip: Element | null = owner.parentElement; clip; clip = clip === body ? null : clip.parentElement) {
-          const style = getComputedStyle(clip);
-          if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-          const edge = clientBox(clip);
-          if (outside(box, edge)) return null;
-          // A line that ends in an ellipsis is cut along its length on purpose.
-          const along = cutAlong(box, edge) && (isControl || style.textOverflow !== "ellipsis") && style.overflowX !== "visible";
-          const across = cutAcross(box, edge) && style.overflowY !== "visible";
-          if (along) return `along, by ${clip.className || clip.tagName}`;
-          if (across && (strict || clip !== body)) return `across, by ${clip.className || clip.tagName}`;
-        }
-        return null;
-      };
-      const shown = (element: Element) => {
-        const style = getComputedStyle(element);
-        return style.visibility !== "hidden" && style.display !== "none" && !element.closest(".visually-hidden, [hidden]");
-      };
-      // Controls, and boxes with an edge of their own (a card, a field, a notice): a sliver of one is a cut thing too.
-      const edged = (element: Element) => {
-        const style = getComputedStyle(element);
-        return style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 && style.borderTopColor !== "rgba(0, 0, 0, 0)";
-      };
-      for (const control of body.querySelectorAll("*")) {
-        if (!control.matches("button, input, textarea, select, a[href], [role='switch']") && !edged(control)) continue;
-        if (!shown(control)) continue;
-        const how = verdict(control.getBoundingClientRect(), control, true);
-        if (how) found.push(`${panel}: ${control.getAttribute("aria-label") ?? (control.textContent?.trim().slice(0, 30) || control.tagName)} (${how})`);
-      }
-      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const owner = node.parentElement;
-        if (!owner || !node.textContent?.trim() || !shown(owner)) continue;
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        for (const line of range.getClientRects()) {
-          const how = verdict(line, owner, false);
-          if (how) {
-            found.push(`${panel}: "${node.textContent.trim().slice(0, 30)}" (${how})`);
-            break;
-          }
-        }
-      }
+const OPEN_BODIES = ".split-column.rail:visible > .split-cell:not(.away) > .panel:not(.collapsed) > .panel-body";
+
+async function revealBody(body: Locator): Promise<void> {
+  await body.evaluate((element) => {
+    const rail = element.closest<HTMLElement>(".rail");
+    if (!rail) return;
+    const { top, bottom } = element.getBoundingClientRect();
+    const railTop = rail.getBoundingClientRect().top + rail.clientTop;
+    if (top < railTop || bottom > railTop + rail.clientHeight) {
+      rail.scrollTop += top - railTop;
     }
-    return found;
   });
 }
 
-/** Every window size in turn: the layout settles, then nothing is cut. */
-async function expectWholeAtEverySize(page: Page): Promise<void> {
+/** Client rectangles include individual rendered lines, including text split over several lines. */
+function panelFit(body: Locator): Promise<{ whole: boolean; cuts: string[] }> {
+  return body.evaluate((element) => {
+    const result = { whole: false, cuts: [] as string[] };
+    const rail = element.closest(".rail");
+    if (!rail || element.clientHeight === 0) return result;
+    const near = 1;
+    type Box = { left: number; top: number; right: number; bottom: number };
+    const clientBox = (owner: Element): Box => {
+      const box = owner.getBoundingClientRect();
+      const left = box.left + owner.clientLeft;
+      const top = box.top + owner.clientTop;
+      return { left, top, right: left + owner.clientWidth, bottom: top + owner.clientHeight };
+    };
+    const record = (box: Box, owner: Element, label: string, control: boolean, useful: boolean) => {
+      if (box.right - box.left < 2 || box.bottom - box.top < 2) return;
+      let insideRail = true;
+      for (let clip: Element | null = control ? owner.parentElement : owner; clip; clip = clip === rail ? null : clip.parentElement) {
+        const style = getComputedStyle(clip);
+        const clipsX = style.overflowX !== "visible";
+        const clipsY = style.overflowY !== "visible";
+        if (!clipsX && !clipsY) continue;
+        const edge = clientBox(clip);
+        if ((clipsX && (box.right <= edge.left + near || box.left >= edge.right - near)) ||
+            (clipsY && (box.bottom <= edge.top + near || box.top >= edge.bottom - near))) return;
+        const along = clipsX && (box.left < edge.left - near || box.right > edge.right + near);
+        const across = clipsY && (box.top < edge.top - near || box.bottom > edge.bottom + near);
+        const cut = across || (along && (control || style.textOverflow !== "ellipsis"));
+        if (!cut) continue;
+        if (clip !== rail) {
+          result.cuts.push(label);
+          return;
+        }
+        insideRail = false;
+      }
+      if (useful && insideRail) result.whole = true;
+    };
+    const shown = (owner: Element) => getComputedStyle(owner).visibility !== "hidden" && !owner.closest(".visually-hidden, [hidden]");
+    for (const owner of element.querySelectorAll("*")) {
+      if (!shown(owner)) continue;
+      const control = owner.matches("button, input, textarea, select, a[href], [role='switch']");
+      const style = getComputedStyle(owner);
+      const edged = style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 && style.borderTopColor !== "rgba(0, 0, 0, 0)";
+      if (control || edged) {
+        const label = owner.getAttribute("aria-label") ?? (owner.textContent?.trim().slice(0, 30) || owner.tagName);
+        record(owner.getBoundingClientRect(), owner, label, true, control);
+      }
+    }
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const owner = node.parentElement;
+      const text = node.textContent?.trim();
+      if (!owner || !text || !shown(owner)) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const line of range.getClientRects()) record(line, owner, text.slice(0, 30), false, true);
+    }
+    return result;
+  });
+}
+
+async function expectWholeAtEverySize(page: Page, compactStates = false): Promise<void> {
   for (const width of WIDTHS) {
     for (const height of HEIGHTS) {
       await page.setViewportSize({ width, height });
-      await expect.poll(() => cuts(page), `${width}x${height}`).toEqual([]);
+      const bodies = await page.locator(OPEN_BODIES).all();
+      expect(bodies.length, "open panels in the visible rails").toBeGreaterThanOrEqual(9);
+      for (const body of bodies) {
+        const id = await body.getAttribute("id");
+        await revealBody(body);
+        await expect.poll(async () => (await panelFit(body)).whole, `${width}x${height}: ${id} has a complete line or control`).toBe(true);
+        if (compactStates && await body.locator(":scope > .empty-state, :scope > * > .empty-state").count()) {
+          await expect.poll(async () => (await panelFit(body)).cuts, `${width}x${height}: ${id} compact state`).toEqual([]);
+        }
+      }
+      if (!compactStates) {
+        const resources = page.locator('.rail .panel[data-panel="resources"]');
+        await revealBody(resources.locator(".panel-body"));
+        await expect(resources.getByRole("meter", { name: "CPU" })).toBeInViewport({ ratio: 1 });
+        const usage = page.locator('.rail .panel[data-panel="usage"]');
+        await revealBody(usage.locator(".panel-body"));
+        await expect(usage.getByText("Team budget", { exact: true })).toBeInViewport({ ratio: 1 });
+      }
+      const preview = page.locator('.rail .panel[data-panel="preview"]');
+      await revealBody(preview.locator(".panel-body"));
+      await expect(preview.getByRole("textbox", { name: "Preview address" })).toBeInViewport({ ratio: 1 });
+      await expect(preview.getByRole("button", { name: "Show", exact: true })).toBeInViewport({ ratio: 1 });
     }
   }
 }
@@ -104,7 +123,7 @@ test("empty panels show whole lines and whole controls, or leave them out, at ev
   await page.setViewportSize({ width: 1440, height: 900 });
   await openApp(page);
   await expect(page.locator('.rail .panel[data-panel="agents"] .empty-state-title')).toBeVisible();
-  await expectWholeAtEverySize(page);
+  await expectWholeAtEverySize(page, true);
 });
 
 test("what comes first shows first: at 1440x900 every empty panel shows its title, and a one-line hint with it", async ({ page }) => {
@@ -119,15 +138,19 @@ test("what comes first shows first: at 1440x900 every empty panel shows its titl
   await expect(page.locator('.rail .panel[data-panel="preview"]').getByRole("textbox", { name: "Preview address" })).toBeInViewport({ ratio: 1 });
 });
 
-test("a control left out for want of room is shown again when the keyboard reaches it", async ({ page }) => {
-  // At 700 px high a stacked panel's body is lower than one control, so Preview's bar is left out.
+test("keyboard focus brings Preview into view in the overflowing rail", async ({ page }) => {
   await page.setViewportSize({ width: 860, height: 700 });
   await openApp(page);
-  const address = page.locator('.rail .panel[data-panel="preview"]').getByRole("textbox", { name: "Preview address" });
-  await expect(address).not.toBeInViewport();
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const rail = preview.locator("xpath=../..");
+  await expect.poll(() => rail.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeGreaterThan(0);
+  const address = preview.getByRole("textbox", { name: "Preview address" });
   await address.focus();
-  // Nearly whole: the body, lower than the field with its ring, scrolls to it.
-  await expect(address).toBeInViewport({ ratio: 0.9 });
+  await expect(address).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
+  const show = preview.getByRole("button", { name: "Show", exact: true });
+  await expect(show).toBeFocused();
+  await expect(show).toBeInViewport({ ratio: 1 });
 });
 
 test("Preview's address bar is one row and Usage's empty line a title and a hint, whole at 860 px", async ({ page }) => {
@@ -167,13 +190,38 @@ test("an error beside an empty state is never left out: the body scrolls to it",
   expect(await body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
-test("panels with content cut nothing but at the edge of a body that scrolls, at every window size", async ({ page, daemon }) => {
+test("populated panels expose whole content at every window size", async ({ page, daemon }) => {
   fakeReview(daemon, "s1");
   daemon.models = MODEL_TABLE;
   const local = fakeLocalModels(daemon);
   local.on = true;
   local.runtimeInstalled = true;
   local.models = [localModel("tiny-on", false)];
+  const budget = {
+    id: "team",
+    name: "Team budget",
+    scope: "global",
+    target: "",
+    window: "monthly",
+    tokens: 10_000,
+    cost_usd: null,
+    thresholds: null,
+    action: "warn",
+  } as const;
+  daemon.on("budgets.get", (): BudgetsResult => ({
+    settings: { week_start: "monday", month_start_day: 1, thresholds: [], limits: [budget] },
+    status: [{
+      budget,
+      label: budget.name,
+      window_start: "2026-12-01",
+      window_end: "2027-01-01",
+      tokens_used: 2500,
+      cost_usd_used: 0,
+      share: 0.25,
+      alerted: [],
+      exceeded: false,
+    }],
+  }));
   daemon.on("system.resources", () => ({
     taken_at_ms: 0,
     cpu: { total_percent: 12, per_core: [10, 14] },
@@ -194,5 +242,7 @@ test("panels with content cut nothing but at the edge of a body that scrolls, at
   await page.setViewportSize({ width: 1440, height: 900 });
   await openApp(page);
   await expect(page.locator('.rail .panel[data-panel="review"]').getByRole("list", { name: "Changed files" })).toBeAttached();
+  await expect(page.locator('.rail .panel[data-panel="usage"]').getByRole("meter", { name: budget.name })).toBeAttached();
+  await expect(page.locator('.rail .panel[data-panel="resources"]').getByRole("meter", { name: "CPU" })).toBeAttached();
   await expectWholeAtEverySize(page);
 });

@@ -73,7 +73,8 @@
 }
 
 .split-column > .split-cell + .split-cell {
-  border-top: 1px solid var(--border);
+  --stack-divider: 1px;
+  border-top: var(--stack-divider) solid var(--border);
 }
 
 /* Folding a stacked panel: it shrinks to its header and the open ones grow into its room. */
@@ -87,6 +88,21 @@
 
 .split-column > .split-cell.collapsed {
   flex: 0 0 auto;
+}
+
+/* Leave each open panel room for its header, body padding and a useful first row. Only the
+   stack scrolls when the cells cannot fit; every body still scrolls through its own content. */
+.split-column.rail {
+  --stack-panel-min: calc(var(--panel-header-h) + var(--sp-1) + 2 * var(--sp-2) + var(--control-h));
+  overflow-y: auto;
+}
+
+.split-column.rail > .split-cell:where(:not(.collapsed, .away)) {
+  min-height: calc(max(var(--stack-panel-min), var(--stack-drag-height, 0px)) + var(--stack-divider, 0px));
+}
+
+.split-column.rail > .split-cell > .panel:not(.collapsed) {
+  min-height: var(--stack-panel-min);
 }
 
 /* The panel a link last led to keeps the height to show what the link points at (LED_MIN,

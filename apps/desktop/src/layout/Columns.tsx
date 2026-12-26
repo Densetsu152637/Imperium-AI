@@ -23,16 +23,17 @@
 // the first and the last are marked, because the gutter at the window's edge is theirs alone.
 
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ExternalLink, GripVertical, MoveRight, X } from "lucide-react";
-import { useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
+import { useState, useRef, type CSSProperties, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
 
 import { IconButton } from "../components/IconButton";
 import { Menu, type MenuItem } from "../components/Menu";
 import type { DropTarget } from "./arrangement";
-import { classifyColumns, dragShares } from "./fold";
-import { drawnFloor, drawnShares, ledCell } from "./led.ts";
+import { classifyColumns } from "./fold";
+import { ledCell } from "./led.ts";
 import { SheetBar } from "./Sheet";
 import { scrollStopProps, useScrollStop } from "./scrollStop";
 import { panelMenuEntries } from "./panelMenu";
+import { startSplitDrag } from "./stackDrag.ts";
 import { getLayout, updateLayout } from "./state";
 
 export type PanelSpec = {
@@ -112,6 +113,7 @@ function Split({
   if (sizes.length !== children.length) {
     setSizes(loadSizes(storageKey, children.length));
   }
+  const [scrollRoom, setScrollRoom] = useState(0);
   const container = useRef<HTMLDivElement>(null);
   const gone = (index: number) => away?.[index] ?? false;
   const folded = (index: number) => (collapsed?.[index] ?? false) || gone(index);
@@ -131,44 +133,13 @@ function Split({
   };
 
   const startDrag = (pair: [number, number]) => (event: ReactPointerEvent) => {
-    const box = container.current?.getBoundingClientRect();
-    if (!box) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    const [a, b] = pair;
-    // Only the open cells share the room, so a delta is measured against their share of it.
-    const open = sizes.reduce((sum, size, index) => (folded(index) ? sum : sum + size), 0);
-    // While a led cell keeps its floor the cells are not drawn at their shares: the drag starts from
-    // the heights as drawn, so the floor ends (the first move saves sizes) with the divider under the pointer.
-    const heights = roomFor >= 0 ? [...(container.current?.children ?? [])].map((cell) => cell.getBoundingClientRect().height) : null;
-    const room = heights ? heights.reduce((sum, height, index) => (folded(index) ? sum : sum + height), 0) : axis === "row" ? box.width : box.height;
-    const total = room / (open || 1);
-    const origin = axis === "row" ? event.clientX : event.clientY;
-    const startSizes = heights ? drawnShares(sizes, heights, folded) : sizes;
-    const floor = heights ? drawnFloor(startSizes[a], startSizes[b]) : undefined;
-    // A column cannot go below its minimum width: its floor as a share, so a drag past it moves nothing.
-    const minShare = (index: number) => {
-      const cell = container.current?.children[index];
-      const px = axis === "row" && cell ? Number.parseFloat(getComputedStyle(cell).minWidth) : 0;
-      return Number.isFinite(px) && total > 0 ? px / total : 0;
-    };
-    // Folding animates the cells; a drag follows the pointer directly.
-    container.current?.classList.add("dragging");
-    const move = (moveEvent: PointerEvent) => {
-      const delta = ((axis === "row" ? moveEvent.clientX : moveEvent.clientY) - origin) / total;
-      const [first, second] = dragShares([startSizes[a], startSizes[b]], delta, [minShare(a), minShare(b)], floor);
-      const next = [...startSizes];
-      next[a] = first;
-      next[b] = second;
+    const element = container.current;
+    if (!element) return;
+    startSplitDrag({ element, axis, sizes, folded, pair, event, update: (next, scrollRoom) => {
+      setScrollRoom(scrollRoom);
       setSizes(next);
       saveSizes(storageKey, next);
-    };
-    const stop = () => {
-      container.current?.classList.remove("dragging");
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", stop);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", stop);
+    } });
   };
 
   // Grow factors summing to less than one leave room unused, so the open cells' shares are
@@ -190,7 +161,11 @@ function Split({
             aria-label={sheet?.index === index ? sheet.label : undefined}
             tabIndex={sheet?.index === index ? -1 : undefined}
             inert={sheet && sheet.index !== index ? true : undefined}
-            style={folded(index) ? undefined : { flexGrow: sizes[index] / openShare, flexBasis: 0 }}
+            style={folded(index) ? undefined : {
+              flexGrow: sizes[index] / openShare,
+              flexBasis: 0,
+              "--stack-drag-height": scrollRoom ? `${scrollRoom * sizes[index]}px` : undefined,
+            } as CSSProperties}
           >
             {sheet?.index === index && <SheetBar label={sheet.label} heading={sheet.heading} onClose={sheet.onClose} />}
             {child}
