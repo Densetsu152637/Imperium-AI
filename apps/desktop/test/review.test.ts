@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import type { ReviewFile, SessionCheckpoint } from "@imperium/protocol";
 
-import { checkpointLabel, filesIn, LINE_MARGIN, lineCounts, lineKind, repoName, revealOffset, reviewBlocked } from "../src/review/review.ts";
+import { checkpointLabel, filesIn, LINE_MARGIN, lineCounts, lineKind, repoName, revealOffset, reviewBlocked, reviewRailOffset } from "../src/review/review.ts";
 
 const turn: SessionCheckpoint = {
   number: 1,
@@ -153,4 +153,23 @@ test("Show diff moves nothing when the name and the changed line already show", 
   assert.ok(revealOffset(view, { top: 120, bottom: 150 }, { top: 238, bottom: 256.4 }) > 0);
   // The line shows but the name is above the edge: the name comes down.
   assert.ok(revealOffset(view, { top: 60, bottom: 90 }, { top: 176, bottom: 194 }) < 0);
+});
+
+test("Show diff minimally reveals the pane above or below a scrolling rail when it fits", () => {
+  const rail = { top: 100, bottom: 500 };
+  const upper = { top: -180, bottom: 12 };
+  assert.equal(reviewRailOffset(rail, upper, { top: -95, bottom: -65 }, { top: -50, bottom: -32 }), -280);
+  const lower = { top: 540, bottom: 732 };
+  assert.equal(reviewRailOffset(rail, lower, { top: 590, bottom: 620 }, { top: 633, bottom: 651 }), 232);
+  assert.equal(reviewRailOffset(rail, { top: 60, bottom: 252 }, { top: 113, bottom: 143 }, { top: 150, bottom: 168 }), 0);
+});
+
+test("Show diff reveals the filename and changed line in a pane taller than its rail", () => {
+  const rail = { top: 100, bottom: 250 };
+  const pane = { top: -50, bottom: 400 };
+  const name = { top: 270, bottom: 300 };
+  const line = { top: 322, bottom: 340 };
+  assert.equal(reviewRailOffset(rail, pane, name, line), revealOffset(rail, name, line));
+  const distant = { top: 412, bottom: 430 };
+  assert.equal(distant.bottom - reviewRailOffset(rail, { ...pane, bottom: 490 }, name, distant), rail.bottom - LINE_MARGIN);
 });

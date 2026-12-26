@@ -74,3 +74,14 @@ export function revealOffset(view: Edges, name: Edges, line: Edges): number {
   const toName = name.top - LINE_MARGIN - view.top;
   return toName + Math.max(0, line.bottom - toName + LINE_MARGIN - view.bottom);
 }
+
+/**
+ * Reveal a linked Review pane in a scrolling rail. When the pane is taller than the rail,
+ * the filename and changed line are the target, with the changed line taking priority.
+ */
+export function reviewRailOffset(view: Edges, panel: Edges, name: Edges, line: Edges): number {
+  if (name.top >= view.top && line.bottom <= view.bottom) return 0;
+  if (panel.bottom - panel.top > view.bottom - view.top) return revealOffset(view, name, line);
+  if (panel.top < view.top) return panel.top - view.top;
+  return Math.max(0, panel.bottom - view.bottom);
+}
