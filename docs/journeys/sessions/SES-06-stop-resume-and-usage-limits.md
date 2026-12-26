@@ -32,6 +32,7 @@ Edge and error branches
 | 6 | Another client changed the policy | `Revert` restores the saved value |
 | 8 | Cancel the send or the confirmed send fails | The message returns with its original attachments. If a newer draft occupies the composer, clear it or finish it first, then activate "Restore failed draft" |
 | 8 | More than one message awaits confirmation | Each question names its own pending message. Answering one leaves the others pending |
+| 8 | The connection changes while confirmation is open | The original confirmation cannot send to the replacement connection. Return the draft with "Don't send", then send again |
 | any | Shortcut rebound in Settings -> Keyboard | Tooltip shows the new keys; old keys do nothing |
 
 Accessibility per step

@@ -4,11 +4,12 @@
 import type { Attachment, BuiltinCommand, SendMode, SessionSendParams } from "@imperium/protocol";
 import type { DaemonClient, Sent } from "@imperium/client";
 
+import { attachedCaller } from "../../daemon/userCall";
 import { budgetStop } from "../../models/budgets";
 import { queueParams, type QueueChange } from "../../sessions/queue";
 import { builtinParams } from "../../sessions/slash";
 import { changeSession, turnCaller, type SessionCtx } from "./context";
-import { deliverBudgetedSend } from "./sendAttempts";
+import { deliverBudgetedSend, onOriginConnection } from "./sendAttempts";
 
 /** Shows the optimistic message until the daemon acknowledges it or this attempt fails. */
 function showPendingSend(ctx: SessionCtx, { session_id: id, text, mode }: SessionSendParams): () => void {
@@ -22,7 +23,10 @@ function showPendingSend(ctx: SessionCtx, { session_id: id, text, mode }: Sessio
 /** Keeps the original payload and composer completion pending across the budget decision. */
 export const sendWithBudget = (ctx: SessionCtx, daemon: DaemonClient, params: SessionSendParams) =>
   deliverBudgetedSend(params, {
-    call: (request) => turnCaller(ctx, params.session_id, daemon).call("session.send", request),
+    call: (request) => {
+      const dispatch = () => turnCaller(ctx, params.session_id, daemon).call("session.send", request);
+      return request.confirm_budget ? onOriginConnection(daemon, attachedCaller, dispatch) : dispatch();
+    },
     ask: (message) => ctx.askSendBudget({
       sessionId: params.session_id,
       text: params.text,
@@ -70,7 +74,9 @@ export const runBuiltin = (ctx: SessionCtx) => async (command: BuiltinCommand, a
       cancelLabel: "Don't run",
     });
     if (!confirmed) return false;
-    return caller.call("session.builtin", { ...params, confirm_budget: true }).then(
+    return onOriginConnection(client, attachedCaller, () =>
+      caller.call("session.builtin", { ...params, confirm_budget: true }),
+    ).then(
       () => true,
       (retryError: unknown) => {
         ctx.report(retryError, "Could not run the command");

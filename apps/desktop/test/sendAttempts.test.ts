@@ -5,7 +5,7 @@ import type { DaemonClient } from "@imperium/client";
 import type { SessionSendParams } from "@imperium/protocol";
 
 import { BUDGET_EXCEEDED } from "../src/models/budgets.ts";
-import { createBudgetDecisions, deliverBudgetedSend } from "../src/app/sessions/sendAttempts.ts";
+import { createBudgetDecisions, deliverBudgetedSend, onOriginConnection } from "../src/app/sessions/sendAttempts.ts";
 
 const askError = (message: string) => ({
   code: BUDGET_EXCEEDED,
@@ -83,4 +83,33 @@ test("a second budget refusal settles the confirmed attempt without prompting or
   assert.equal(asks, 1);
   assert.deepEqual(calls, [first, { ...first, confirm_budget: true }]);
   assert.deepEqual(reported, [refusal]);
+});
+
+test("a stale budget callback cannot confirm through the replacement privileged route", async () => {
+  const replacement = {} as DaemonClient;
+  const decisions = createBudgetDecisions();
+  const privilegedCalls: { connection: DaemonClient; request: SessionSendParams }[] = [];
+  const reported: unknown[] = [];
+  let live = source;
+  const privilegedCall = async (request: SessionSendParams) => {
+    privilegedCalls.push({ connection: live, request });
+    if (!request.confirm_budget) throw askError("Budget used up");
+  };
+  const result = deliverBudgetedSend(first, {
+    call: (request) => request.confirm_budget
+      ? onOriginConnection(source, () => live, () => privilegedCall(request))
+      : privilegedCall(request),
+    ask: (message) => decisions.ask({ text: first.text, sessionId: first.session_id, message }, source),
+    showPending: () => () => undefined,
+    report: (error) => reported.push(error),
+  });
+
+  await Promise.resolve();
+  const [stale] = decisions.read();
+  live = replacement;
+  stale.answer(true);
+  assert.equal(await result, false);
+  assert.deepEqual(privilegedCalls, [{ connection: source, request: first }]);
+  assert.match(String(reported[0]), /connection changed before confirmation/);
+  assert.deepEqual(decisions.read(), []);
 });

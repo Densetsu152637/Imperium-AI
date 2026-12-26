@@ -1976,6 +1976,7 @@ an inline confirmation for that message. *Send anyway* resubmits the original me
 attachments with `confirm_budget`. *Don't send* returns the draft for editing. A refused confirmed
 send also returns the draft, using *Restore failed draft* if the composer already contains new input.
 Each decision belongs to the message that prompted it, even when several messages are waiting.
+If the connection changes, return the pending draft to the composer and send it again.
 A / command run past such a budget asks in a ConfirmDialog (*Run anyway* or *Don't run*).
 A blocked turn says which budget blocks it and when it resets.
 

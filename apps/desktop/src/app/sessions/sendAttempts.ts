@@ -45,6 +45,16 @@ export function createBudgetDecisions() {
   };
 }
 
+/** Check immediately before invoking the transport, without yielding to a connection replacement. */
+export function onOriginConnection<Result>(
+  origin: object,
+  live: () => object | null,
+  dispatch: () => Promise<Result>,
+): Promise<Result> {
+  if (live() !== origin) return Promise.reject(new Error("The connection changed before confirmation. Try the draft again."));
+  return dispatch();
+}
+
 type SendDelivery = {
   call: (params: SessionSendParams) => Promise<unknown>;
   ask: (message: string) => Promise<boolean>;
