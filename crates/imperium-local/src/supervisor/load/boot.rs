@@ -67,7 +67,9 @@ impl Supervisor {
             draft_dropped = true;
         }
         // A draft that is not loaded holds no memory: release what the plan reserved for it.
-        if draft_dropped && let Some(draft) = drafting.draft() {
+        if (draft_dropped || spec.draft.is_none())
+            && let Some(draft) = drafting.draft()
+        {
             release_draft(&mut placement, draft.memory(served.pool_tokens, cpu_pinned));
         }
         let seconds = started.elapsed().as_secs_f64();
@@ -211,7 +213,7 @@ impl Supervisor {
             cpu_pinned,
             ..
         } = *boot;
-        let mut launched = self.launch_once(spec, placement).await;
+        let mut launched = self.launch_once(boot, spec, placement, draft_notice).await;
         // A runtime that does not know the model's kind refuses it the same way again. With a
         // draft it may be the draft it does not know, which the start without it below tells.
         let refused = |error: &LaunchError| {
@@ -227,7 +229,7 @@ impl Supervisor {
             && !refused(error)
         {
             tracing::warn!(model = %model.id, %error, "could not start the model; trying once more");
-            launched = self.launch_once(spec, placement).await;
+            launched = self.launch_once(boot, spec, placement, draft_notice).await;
         }
         let mut draft_dropped = false;
         if let Err(error) = &launched
@@ -240,7 +242,7 @@ impl Supervisor {
             let message = error.message.clone();
             tracing::warn!(model = %model.id, error = %message, draft = %draft.model.id, "could not start the model with its draft; trying without it");
             spec.draft = None;
-            launched = self.launch_once(spec, placement).await;
+            launched = self.launch_once(boot, spec, placement, draft_notice).await;
             if launched.is_ok() {
                 let reason = speculative::skipped(
                     &draft.model.id,
@@ -270,7 +272,7 @@ impl Supervisor {
                 ram_bytes: prior.ram_bytes + cache_bytes,
                 ..prior
             };
-            launched = self.launch_once(spec, placement).await;
+            launched = self.launch_once(boot, spec, placement, draft_notice).await;
         }
         (launched, draft_dropped)
     }
@@ -278,9 +280,23 @@ impl Supervisor {
     /// Observe each launch before the startup fallback can put it on the GPU again.
     async fn launch_once(
         &self,
-        spec: &LaunchSpec,
+        boot: &Boot<'_>,
+        spec: &mut LaunchSpec,
         placement: &Placement,
+        draft_notice: &mut Option<String>,
     ) -> Result<Box<dyn Server>, LaunchError> {
+        if spec.draft.is_some()
+            && let Some(draft) = boot.drafting.draft()
+            && self.recovery_problem(&draft.model.id).is_some()
+        {
+            // Recheck at each actual start. A draft can have paused while the parent
+            // waited for evictions or after a failed start.
+            spec.draft = None;
+            *draft_notice = Some(speculative::skipped(
+                &draft.model.id,
+                "automatic loading is paused",
+            ));
+        }
         let result = self.launcher.launch(spec).await;
         if result.as_ref().is_err_and(|error| error.unexplained_exit)
             && uses_gpu(spec.cpu_only, placement)

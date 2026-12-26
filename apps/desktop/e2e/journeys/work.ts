@@ -114,6 +114,13 @@ export const J11: Journey = {
   title: "local models: turn on, install the runtime, download, test",
   async run({ page, daemon }) {
     const local = fakeLocalModels(daemon);
+    let receivedPausedListing = () => {};
+    const pausedListing = new Promise<void>((resolve) => { receivedPausedListing = resolve; });
+    page.on("websocket", (socket) => {
+      socket.on("framereceived", ({ payload }) => {
+        if (payload.toString().includes("older paused listing")) receivedPausedListing();
+      });
+    });
     // With a model table the panel also has its filter, under the summary.
     daemon.models = MODEL_TABLE;
     await openApp(page);
@@ -196,9 +203,21 @@ export const J11: Journey = {
     daemon.notify("model.residency", { action: "unload", reason: "crashed", model_id: "tiny-q4", ok: true, bytes: 0, seconds: 0 });
     await expect(models.getByText(recovery, { exact: true })).toBeVisible();
     await expect(row.getByRole("button", { name: "Test", exact: true })).toBeEnabled();
+    const olderRecovery = "older paused listing";
+    local.models = [{ ...localModel("tiny-q4", false), recovery: olderRecovery }];
+    const delayed = local.holdNextListing();
+    daemon.notify("model.residency", { action: "pause", reason: "crashed", model_id: "tiny-q4", ok: true, bytes: 0, seconds: 0 });
+    await delayed.started;
     local.models = [localModel("tiny-q4", true)];
     daemon.notify("model.residency", { action: "load", reason: "request", model_id: "tiny-q4", ok: true, bytes: 512, seconds: 0 });
     await expect(models.getByText(recovery, { exact: true })).toHaveCount(0);
+    await expect(row.getByRole("button", { name: "Unload" })).toBeVisible();
+
+    // The old reply arrives after the remote retry has already been drawn.
+    delayed.release();
+    await pausedListing;
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(models.getByText(olderRecovery, { exact: true })).toHaveCount(0);
     await expect(row.getByRole("button", { name: "Unload" })).toBeVisible();
   },
 };

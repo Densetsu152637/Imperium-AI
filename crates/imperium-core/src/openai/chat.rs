@@ -17,7 +17,7 @@ use imperium_api::{
 };
 use imperium_engine::ResolvedModel;
 use imperium_local::supervisor::Supervisor;
-use imperium_models::{DataLines, ReasoningStyle, stream_error_detail};
+use imperium_models::{DataLines, ReasoningStyle, stream_failure};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
@@ -599,12 +599,13 @@ async fn pump(
             let Ok(mut value) = serde_json::from_str::<Value>(&payload) else {
                 continue;
             };
-            if let Some(detail) = stream_error_detail(&value["error"]) {
+            if let Some(error) = stream_failure(&value["error"]) {
                 let recovery = lease
                     .as_ref()
                     .and_then(|lease| lease.failure_reporter.as_ref())
-                    .and_then(|report| report(&detail));
-                let failure = ApiError::upstream(502, recovery.as_deref().unwrap_or(&detail));
+                    .and_then(|report| report(error.diagnostic()));
+                let message = recovery.unwrap_or_else(|| error.to_string());
+                let failure = ApiError::upstream(502, &message);
                 deliver(&send, event(&failure.to_json())).await;
                 break 'relay;
             }

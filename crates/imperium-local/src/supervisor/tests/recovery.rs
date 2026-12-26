@@ -99,6 +99,29 @@ async fn an_inference_error_pauses_only_the_server_generation_that_reported_it()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_buffered_device_error_pauses_the_most_recent_retired_generation() {
+    let launcher = Arc::new(FakeLauncher::default());
+    let supervisor = supervisor(launcher.clone());
+    let lease = supervisor.acquire("a", "session/agent").await.unwrap();
+    let report = lease.failure_reporter.as_ref().unwrap();
+    *lock(&launcher.exit_reason) = Some("the process exited without a diagnosis".into());
+    retire(&supervisor).await;
+    assert!(supervisor.loaded().is_empty());
+    assert!(supervisor.recovery_problem("a").is_none());
+
+    let mut moves = supervisor.moves();
+    let reason = report("VK_ERROR_DEVICE_LOST").unwrap();
+    assert!(reason.contains("graphics device loss"));
+    let moved = moves.try_recv().unwrap();
+    assert_eq!(moved.action, Action::Pause { model: "a".into() });
+    assert_eq!(moved.reason, Reason::Crashed);
+    drop(lease);
+
+    expect_paused(&supervisor, "graphics device loss").await;
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_short_burst_of_gpu_crashes_pauses_automatic_loading() {
     for (use_gpu, delay, paused) in [(true, 0, true), (true, 31, false), (false, 0, false)] {
         let launcher = Arc::new(FakeLauncher::default());
@@ -179,4 +202,173 @@ async fn ordinary_launcher_errors_and_cpu_startup_exits_keep_trying() {
         assert_eq!(launcher.launches.load(Ordering::SeqCst), 6);
         assert!(supervisor.recovery_problem("a").is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_loss_observations_and_crash_bursts_survive_supervisor_restart() {
+    for source in ["startup", "process", "buffered", "burst"] {
+        let data = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(FakeLauncher::default());
+        let first = supervisor(launcher.clone());
+        first.use_recovery_store(data.path());
+        match source {
+            "startup" => {
+                *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
+                assert!(first.acquire("a", "agent").await.is_err());
+            }
+            "process" | "buffered" => {
+                let lease = first.acquire("a", "agent").await.unwrap();
+                *lock(&launcher.exit_reason) = if source == "process" {
+                    Some("VK_ERROR_DEVICE_LOST".into())
+                } else {
+                    Some("exit status 1".into())
+                };
+                retire(&first).await;
+                if source == "buffered" {
+                    let report = lease.failure_reporter.as_ref().unwrap();
+                    assert!(report("VK_ERROR_DEVICE_LOST").is_some());
+                }
+            }
+            "burst" => {
+                launcher.unexplained_start.store(true, Ordering::SeqCst);
+                for _ in 0..2 {
+                    assert!(first.acquire("a", "agent").await.is_err());
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(first.recovery_problem("a").is_some(), "{source}");
+        drop(first);
+
+        let resumed = Arc::new(FakeLauncher::default());
+        let restarted = supervisor(resumed.clone());
+        restarted.use_recovery_store(data.path());
+        let refused = restarted.acquire("a", "another/agent").await.unwrap_err();
+        assert!(refused.contains("paused"), "{source}: {refused}");
+        assert_eq!(resumed.launches.load(Ordering::SeqCst), 0, "{source}");
+        drop(restarted.acquire("b", "another/agent").await.unwrap());
+        assert_eq!(resumed.launches.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_successful_user_test_clears_only_its_durable_pause() {
+    let data = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::default());
+    let first = supervisor(launcher.clone());
+    first.use_recovery_store(data.path());
+    *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
+    for id in ["a", "b"] {
+        assert!(first.acquire(id, "agent").await.is_err());
+    }
+    drop(first);
+
+    let restarted = supervisor(Arc::new(FakeLauncher::default()));
+    restarted.use_recovery_store(data.path());
+    assert!(restarted.recovery_problem("a").is_some());
+    assert!(restarted.recovery_problem("b").is_some());
+    drop(
+        restarted
+            .acquire_for_test("a", LocalRequest::default())
+            .await
+            .unwrap(),
+    );
+    drop(restarted);
+
+    let verified = supervisor(Arc::new(FakeLauncher::default()));
+    verified.use_recovery_store(data.path());
+    assert!(verified.recovery_problem("a").is_none());
+    assert!(verified.recovery_problem("b").is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_durable_clear_stops_the_replacement_and_leaves_the_pause() {
+    let data = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::default());
+    let runtime = supervisor(launcher.clone());
+    runtime.use_recovery_store(data.path());
+    *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
+    assert!(runtime.acquire("a", "agent").await.is_err());
+    *lock(&launcher.start_error) = None;
+
+    let journal = data.path().join(GPU_RECOVERY_DIR).join("paused.json");
+    let preserved = journal.with_extension("saved");
+    std::fs::rename(&journal, &preserved).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let error = runtime
+        .acquire_for_test("a", LocalRequest::default())
+        .await
+        .unwrap_err();
+    assert!(error.contains("could not be saved"), "{error}");
+    assert!(
+        runtime
+            .recovery_problem("a")
+            .unwrap()
+            .contains("live pause")
+    );
+    assert!(runtime.loaded().is_empty());
+    assert_eq!(launcher.running.load(Ordering::SeqCst), 0);
+
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::rename(preserved, &journal).unwrap();
+    drop(runtime);
+    let restarted = supervisor(Arc::new(FakeLauncher::default()));
+    restarted.use_recovery_store(data.path());
+    assert!(restarted.recovery_problem("a").is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_pause_write_still_blocks_the_live_supervisor() {
+    let data = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::default());
+    let runtime = supervisor(launcher.clone());
+    runtime.use_recovery_store(data.path());
+    let journal = data.path().join(GPU_RECOVERY_DIR).join("paused.json");
+    std::fs::create_dir(&journal).unwrap();
+
+    *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
+    let error = runtime.acquire("a", "agent").await.unwrap_err();
+    assert!(error.contains("live pause"), "{error}");
+    *lock(&launcher.start_error) = None;
+    assert!(runtime.acquire("a", "different/agent").await.is_err());
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_or_cancelled_user_test_keeps_the_durable_pause() {
+    let data = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::default());
+    let runtime = supervisor(launcher.clone());
+    runtime.use_recovery_store(data.path());
+    *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
+    assert!(runtime.acquire("a", "agent").await.is_err());
+
+    *lock(&launcher.start_error) = Some("ordinary start failure".into());
+    assert!(
+        runtime
+            .acquire_for_test("a", LocalRequest::default())
+            .await
+            .is_err()
+    );
+    assert!(runtime.recovery_problem("a").is_some());
+
+    *lock(&launcher.start_error) = None;
+    let abandoned = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.acquire_for_test("a", LocalRequest::default()).await }
+    });
+    for _ in 0..32 {
+        if launcher.launches.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 3);
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    drop(runtime);
+
+    let restarted = supervisor(Arc::new(FakeLauncher::default()));
+    restarted.use_recovery_store(data.path());
+    assert!(restarted.recovery_problem("a").is_some());
 }

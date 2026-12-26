@@ -14,7 +14,7 @@ pub(crate) struct StreamChunk {
 
 impl StreamChunk {
     pub(crate) fn check_error(&self) -> Result<(), ModelError> {
-        match stream_error_detail(&self.error) {
+        match stream_failure(&self.error) {
             Some(detail) => Err(ModelError::Stream(detail)),
             None => Ok(()),
         }
@@ -69,7 +69,7 @@ pub(crate) struct CompletionChunk {
 
 impl CompletionChunk {
     pub(crate) fn check_error(&self) -> Result<(), ModelError> {
-        match stream_error_detail(&self.error) {
+        match stream_failure(&self.error) {
             Some(detail) => Err(ModelError::Stream(detail)),
             None => Ok(()),
         }

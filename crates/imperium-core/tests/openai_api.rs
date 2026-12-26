@@ -63,15 +63,21 @@ async fn fake_model_server() -> (String, Received) {
             )
                 .into_response();
         }
-        if body["stream"] == true && body["messages"][0]["content"] == "lose-device" {
-            return (
-                [("content-type", "text/event-stream")],
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
-                    "data: {\"error\":{\"message\":\"VK_ERROR_DEVICE_LOST: runtime private detail\"}}\n\n"
-                ),
-            )
-                .into_response();
+        if body["stream"] == true {
+            let diagnostic = match body["messages"][0]["content"].as_str() {
+                Some("lose-device") => Some("VK_ERROR_DEVICE_LOST: runtime private detail"),
+                Some("private-stream-error") => Some("synthetic private detail"),
+                _ => None,
+            };
+            if let Some(diagnostic) = diagnostic {
+                let delta = json!({"choices": [{"delta": {"content": "Hel"}}]});
+                let error = json!({"error": {"message": diagnostic}});
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {delta}\n\ndata: {error}\n\n"),
+                )
+                    .into_response();
+            }
         }
         let usage = json!({"prompt_tokens": 12, "completion_tokens": 5});
         if body["stream"] == true {
@@ -174,8 +180,12 @@ static PORT_RANGE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// A daemon with one local model, "tiny", served by the fake server, and one hosted row,
 /// "fake:big", served by it too. `extra` is more user config.
 async fn fixture(home: &Path, extra: &str) -> Fixture {
+    fixture_in_mode(home, extra, false).await
+}
+
+async fn fixture_in_mode(home: &Path, extra: &str, server_mode: bool) -> Fixture {
     let shared = PORT_RANGE.read().await;
-    let mut fixture = daemon(home, extra).await;
+    let mut fixture = daemon(home, extra, server_mode).await;
     fixture._shared = Some(shared);
     fixture
 }
@@ -184,12 +194,12 @@ async fn fixture(home: &Path, extra: &str) -> Fixture {
 /// enables the API while it runs.
 async fn exclusive_fixture(home: &Path, extra: &str) -> Fixture {
     let exclusive = PORT_RANGE.write().await;
-    let mut fixture = daemon(home, extra).await;
+    let mut fixture = daemon(home, extra, false).await;
     fixture._exclusive = Some(exclusive);
     fixture
 }
 
-async fn daemon(home: &Path, extra: &str) -> Fixture {
+async fn daemon(home: &Path, extra: &str, server_mode: bool) -> Fixture {
     let (url, received) = fake_model_server().await;
     let config = format!(
         "[models]\ndefault = \"llamacpp:tiny\"\n\
@@ -203,10 +213,12 @@ async fn daemon(home: &Path, extra: &str) -> Fixture {
     let paths = imperium_config::Paths::under(home);
     std::fs::create_dir_all(paths.config_dir()).unwrap();
     std::fs::write(paths.user_config_file(), config).unwrap();
-    let settings = imperium_config::load(&paths, None, Vec::new())
+    let mut settings = imperium_config::load(&paths, None, Vec::new())
         .unwrap()
         .settings()
         .unwrap();
+    // Production takes this setting from the server environment only, never from TOML.
+    settings.daemon.server = server_mode;
     let hardware = Hardware {
         gpus: vec![Gpu {
             name: "test".into(),
@@ -233,6 +245,8 @@ async fn daemon(home: &Path, extra: &str) -> Fixture {
             launches: Arc::clone(&launches),
         }),
     );
+    std::fs::create_dir_all(paths.data_dir()).unwrap();
+    supervisor.use_recovery_store(paths.data_dir());
     let local = LocalRuntime::with_supervisor(Arc::clone(&supervisor), hardware);
     let secrets = Arc::new(MemorySecrets::new());
     imperium_config::SecretStore::store(&*secrets, &"fake-key".parse().unwrap(), "sk-hosted-key")
@@ -362,13 +376,26 @@ async fn a_stream_error_pauses_the_local_server_until_the_users_test() {
 }
 
 #[tokio::test]
+async fn an_unmatched_local_stream_error_omits_the_diagnostic_and_keeps_the_model_usable() {
+    let home = tempfile::tempdir().unwrap();
+    let mut fixture = fixture(home.path(), "[models.local]\nenabled = true\n").await;
+    let (base, token) = fixture.enable().await;
+    let body = chat_body(
+        "llamacpp:tiny",
+        json!({"stream": true, "messages": [{"role": "user", "content": "private-stream-error"}]}),
+    );
+    let response = post_chat(&base, &token, &body).await;
+    let text = response.text().await.unwrap();
+    assert!(text.contains("the model endpoint reported an error in its stream"));
+    assert!(!text.contains("synthetic private detail"));
+    assert!(fixture.supervisor.recovery_problem("tiny").is_none());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_server_token_can_test_an_ordinary_model_but_cannot_clear_a_pause() {
     let home = tempfile::tempdir().unwrap();
-    let mut fixture = fixture(
-        home.path(),
-        "[models.local]\nenabled = true\n[daemon]\nserver = true\n",
-    )
-    .await;
+    let mut fixture = fixture_in_mode(home.path(), "[models.local]\nenabled = true\n", true).await;
     fixture.connection = Connection::new(Arc::clone(&fixture.state));
     fixture
         .call(
@@ -400,6 +427,68 @@ async fn a_server_token_can_test_an_ordinary_model_but_cannot_clear_a_pause() {
     );
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
     assert!(fixture.supervisor.recovery_problem("tiny").is_some());
+}
+
+#[tokio::test]
+async fn server_token_shutdown_retains_a_pause_until_the_stopped_service_operator_clears_it() {
+    use imperium_api::LocalModels;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = "[models.local]\nenabled = true\n";
+    let remote = |fixture: &mut Fixture| {
+        let mut agent = Connection::new(Arc::clone(&fixture.state));
+        agent.handle_text(
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "system.handshake",
+                "params": {"client": {"name": "test", "version": "0"},
+                           "protocol": imperium_protocol::PROTOCOL_VERSION},
+            })
+            .to_string(),
+        );
+        fixture.connection = agent;
+    };
+    let mut running = fixture_in_mode(home.path(), config, true).await;
+    remote(&mut running);
+    let lease = running.supervisor.acquire("tiny", "agent").await.unwrap();
+    let report = lease.failure_reporter.as_ref().unwrap();
+    assert!(report("VK_ERROR_DEVICE_LOST").is_some());
+    drop(lease);
+    let shutdown = running.call("system.shutdown", json!({})).await;
+    assert!(shutdown["pid"].is_number(), "{shutdown}");
+    running.state.shutdown_requested().await;
+    drop(running);
+
+    // The production Compose service automatically comes up on the same data volume.
+    let mut restarted = fixture_in_mode(home.path(), config, true).await;
+    remote(&mut restarted);
+    let test = || json!({"model": "llamacpp:tiny"});
+    let result = restarted.call("models.test", test()).await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("graphics device loss")
+    );
+    assert_eq!(restarted.launches.load(Ordering::SeqCst), 0);
+    drop(restarted);
+
+    // The operator edits only the matching record while the service is stopped.
+    let journal = imperium_config::Paths::under(home.path())
+        .data_dir()
+        .join(imperium_local::supervisor::GPU_RECOVERY_DIR)
+        .join("paused.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    stored["paused"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|record| record["model_id"] != "tiny");
+    std::fs::write(&journal, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let mut recovered = fixture_in_mode(home.path(), config, true).await;
+    remote(&mut recovered);
+    let result = recovered.call("models.test", test()).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(recovered.launches.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

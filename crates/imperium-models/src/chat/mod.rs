@@ -477,6 +477,8 @@ mod wire;
 #[cfg(test)]
 use error::parse_wait;
 pub(crate) use error::retry_after;
-pub use error::{CloudFailure, CloudFailureKind, Completion, ModelError, stream_error_detail};
+pub use error::{
+    CloudFailure, CloudFailureKind, Completion, ModelError, StreamFailure, stream_failure,
+};
 use wire::*;
 pub(crate) use wire::{Assembler, StreamChunk};

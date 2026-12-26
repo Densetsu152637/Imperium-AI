@@ -31,6 +31,8 @@ pub enum Action {
     Load { model: String },
     /// Stop a model's server, saving the slots of agents that can come back.
     Unload { model: String },
+    /// Record a late diagnostic that paused automatic loading of an already retired model.
+    Pause { model: String },
     /// Save an agent's slot to disk and free its KV cells.
     SaveSlot { model: String, holder: String },
     /// Bring an agent's saved slot back (loading its model first if needed).
@@ -48,6 +50,7 @@ impl Action {
         match self {
             Action::Load { .. } => "load",
             Action::Unload { .. } => "unload",
+            Action::Pause { .. } => "pause",
             Action::SaveSlot { .. } => "save_slot",
             Action::RestoreSlot { .. } => "restore_slot",
             Action::ResizePool { .. } => "resize_pool",
@@ -60,6 +63,7 @@ impl Action {
         match self {
             Action::Load { model }
             | Action::Unload { model }
+            | Action::Pause { model }
             | Action::SaveSlot { model, .. }
             | Action::RestoreSlot { model, .. }
             | Action::ResizePool { model, .. } => Some(model),

@@ -1177,12 +1177,23 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   up to 5 minutes (`ResidencyPolicy::crash_backoff`).
   A reported graphics device loss or three GPU server crashes in one minute pause
   automatic loading. That window includes crashes before the server is ready when
-  there is no startup diagnostic. An inference stream can report device loss after
+  there is no startup diagnostic. Paused models are skipped as draft models.
+  An inference stream can report device loss after
   sending part of its answer. The model row and calls asking for it show why.
   Once the GPU is ready, choose **Test** in Local models or run
   `imperium models test <model>` from your own local terminal. A successful start
-  clears the pause and updates open desktops. In server mode, an operator can
-  restart the daemon once the GPU is ready.
+  clears the pause and updates open desktops.
+- **Server operator recovery.** The daemon keeps pauses across restarts in
+  `gpu-recovery/paused.json` under its data directory. Once the GPU is ready,
+  stop the service, remove only the matching `model_id` entry from the JSON
+  file’s `paused` array, and start the service with the same data volume. Keep
+  the journal's version, private permissions and all other entries. A daemon restart alone leaves
+  the pause in place. The daemon blocks automatic loading if it cannot verify
+  the journal. If it reports a failed write, the pause stays in effect for the
+  running daemon. Restore journal access before restarting. The journal is
+  protected from agent file tools and OS- or container-isolated commands.
+  An operator with data-volume access, and code already trusted to run with the
+  daemon account’s unrestricted filesystem rights, can edit it.
 - **The budget follows the machine.** Every 30 s the controller reads the free VRAM (and, while
   no model is loaded, the available RAM) the way the start did, `[hardware]` overrides included,
   and moves the budget when it changed by 512 MiB or more: VRAM is what is free plus what the
@@ -1220,7 +1231,8 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   `holder`, `reason`, `ok`, `detail`, `seconds`, `bytes`). Reasons: `call`, `resume`, `room`,
   `more_gpu`, `swap_gain`, `gpu_rule`, `critic`, `aged`, `idle`, `config`, `grow`, `shrink`,
   `experts_to_ram`, `experts_to_gpu` (see [expert offload](#mixture-of-experts-expert-offload-implemented)), `promote`,
-  `request`, `yield`, `stopped`, `budget`, `crashed`. An eviction's `detail` names the model it made room
+  `request`, `yield`, `stopped`, `budget`, `crashed`. A `pause` action can report a device-loss
+  diagnostic that arrived after the server was retired. An eviction's `detail` names the model it made room
   for, a load's its placement. `model.swapped_out` keeps its coarser reasons (every eviction for
   a load is `room`).
 

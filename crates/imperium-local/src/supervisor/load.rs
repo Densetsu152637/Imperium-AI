@@ -21,6 +21,15 @@ impl Supervisor {
     ) -> Result<Plan, String> {
         let launch = self.launch(&model.id);
         let drafting = self.drafting(model, &launch, launch.pool_tokens);
+        let drafting = match drafting {
+            Drafting::On(draft) if self.recovery_problem(&draft.model.id).is_some() => {
+                Drafting::Skipped(speculative::skipped(
+                    &draft.model.id,
+                    "automatic loading is paused",
+                ))
+            }
+            drafting => drafting,
+        };
         let cpu = self.cpu_slots(&model.id).is_some();
         let footprint = drafted_footprint(
             model,
@@ -38,11 +47,7 @@ impl Supervisor {
         };
         let backend = Arc::clone(self.backend(model.format).ok_or_else(no_room)?);
         let mut state = lock(&self.state);
-        let manual_retry = match state.recovery_problem(&model.id) {
-            Some(_) if mode == AcquireMode::UserTest => true,
-            Some(problem) => return Err(problem),
-            None => false,
-        };
+        let manual_retry = state.authorize_boot(&model.id, mode)?;
         // Held until the victims have left the loaded set: a claim either counts, or arrives
         // after the model is gone (its holder then reloads it on its next call).
         let users = lock(&self.presence.users);
@@ -261,6 +266,7 @@ impl Supervisor {
         let swapping = self
             .swap_out_detached(victims, why, Some(&model.id), swapping)
             .await?;
+        lock(&self.state).begin_boot(&model.id, mode)?;
         let wait = self.restart_wait(&model.id).unwrap_or(LocalWait::Loading);
         lock(&self.waits).insert(holder.to_string(), wait);
         let boot = Boot {
@@ -306,7 +312,12 @@ impl Supervisor {
         let bytes = booted.placement.vram_bytes + booted.placement.ram_bytes;
         let moved = self.load_move(&boot, &booted);
         let loaded = loaded_entry(&boot, holder, booted, pool, key, launch, stale);
-        lock(&self.state).publish_load(&model.id, call, mode, loaded, seconds);
+        let published = lock(&self.state).publish_load(&model.id, call, mode, loaded, seconds);
+        if let Err(problem) = published {
+            return Err(self
+                .cancel_unpublished(&model.id, lease, &*server, moved, problem)
+                .await);
+        }
         lock(&self.memory).load_ended(&model.id, true);
         self.record(moved);
         drop(swapping);
@@ -327,6 +338,22 @@ impl Supervisor {
             intact: false,
         };
         Ok(self.restore(&model.id, holder, lease, restore, cause).await)
+    }
+
+    async fn cancel_unpublished(
+        &self,
+        model: &str,
+        lease: LocalLease,
+        server: &dyn Server,
+        moved: Move,
+        problem: String,
+    ) -> String {
+        drop(lease);
+        server.stop().await;
+        lock(&self.memory).load_ended(model, false);
+        self.record(Move::failed(moved.action, Reason::Crashed, problem.clone()));
+        self.changed.notify_waiters();
+        problem
     }
 
     /// Lets go of the swap, wakes the waiters and records the failed load; returns the error.

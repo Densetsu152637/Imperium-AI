@@ -32,6 +32,7 @@ impl Supervisor {
             Action::Unload { model } if reason == Reason::Crashed => {
                 self.unload_crashed(&model).await
             }
+            Action::Pause { .. } => Err("a recovery pause requires a runtime failure".into()),
             Action::Unload { model } => self
                 .unload_for(&model, reason)
                 .await

@@ -37,8 +37,8 @@ impl ObservedClient {
                 status: 500..=599,
                 body,
                 ..
-            }
-            | ModelError::Stream(body) => body,
+            } => body.as_str(),
+            ModelError::Stream(failure) => failure.diagnostic(),
             _ => return error,
         };
         match (self.report)(detail) {

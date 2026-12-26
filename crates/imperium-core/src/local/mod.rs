@@ -179,6 +179,7 @@ impl LocalRuntime {
                 gpu_profiles,
             )),
         );
+        supervisor.use_recovery_store(paths.data_dir());
         supervisor.set_cpu_pinned(cpu_pins(settings));
         supervisor.set_not_offered(switched_off(&supervisor, settings));
         // Memory estimates corrected by what benchmark runs measured on this hardware.
