@@ -129,7 +129,8 @@ pub(super) async fn run_subagent(
             )
             .await;
     }
-    if resumed {
+    // Fit the conversation only on a model allowed to read it. The turn reports the refusal.
+    if resumed && (agent.model.local || (agent.labelled | shared.labels_of(&id)) == 0) {
         match agent.fit_current().await {
             Ok(fit) if fit.compaction.is_some() => agent.checkpoint(),
             Ok(_) => {}

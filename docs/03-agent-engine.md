@@ -981,7 +981,8 @@ root sees only reports.
 
 When a matching user routing rule chooses the hosted model, the session records that choice for
 each chunk agent and the reducer. After the root switches to a local model, those agents can
-receive follow-ups or resume on their recorded model, including after a daemon restart.
+receive follow-ups or resume on the chosen model. Resuming on that model after a daemon restart
+requires [kept agent state](#agent-state) and the model to still be available.
 Automatically routed hosted agents cannot continue after the switch. Labelled data stays local.
 
 Delegation must not burn tokens while subagents work.

@@ -4,8 +4,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
-use axum::routing::post;
+use axum::extract::State;
+use axum::http::Uri;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels};
 use imperium_config::{Location, RoutingRule, Tier};
 use imperium_engine::{CatalogModel, ResolvedModel, Session, SessionConfig, agents_dir};
@@ -20,6 +22,7 @@ use tokio::sync::watch;
 #[derive(Debug)]
 struct Fake {
     subagent_models: Mutex<Vec<String>>,
+    measurement_requests: Mutex<Vec<String>>,
     held: watch::Receiver<bool>,
 }
 
@@ -50,8 +53,27 @@ fn root_call(said: &str) -> Option<(String, String)> {
     Some((tool.into(), arguments.into()))
 }
 
+async fn measure(State(fake): State<Arc<Fake>>, uri: Uri) -> Json<Value> {
+    let path = uri.path();
+    fake.measurement_requests
+        .lock()
+        .unwrap()
+        .push(path.to_string());
+    Json(match path {
+        "/tokenize" => json!({"tokens": [1]}),
+        "/apply-template" => json!({"prompt": "rendered"}),
+        "/props" => json!({"n_ctx": 65_536}),
+        _ => unreachable!(),
+    })
+}
+
 async fn serve(fake: Arc<Fake>) -> String {
-    let app = Router::new().route(
+    let measurement = Router::new()
+        .route("/tokenize", post(measure))
+        .route("/apply-template", post(measure))
+        .route("/props", get(measure))
+        .with_state(Arc::clone(&fake));
+    let chat = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
             let fake = Arc::clone(&fake);
@@ -83,7 +105,7 @@ async fn serve(fake: Arc<Fake>) -> String {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    tokio::spawn(async move { axum::serve(listener, chat.merge(measurement)).await });
     url
 }
 
@@ -142,6 +164,7 @@ async fn lab_with_rule(rule: RoutingRule) -> Lab {
     let (hold, held) = watch::channel(false);
     let fake = Arc::new(Fake {
         subagent_models: Mutex::new(Vec::new()),
+        measurement_requests: Mutex::new(Vec::new()),
         held,
     });
     let url = serve(Arc::clone(&fake)).await;
@@ -161,6 +184,7 @@ fn start_session(dir: &std::path::Path, url: &str, rule: RoutingRule, resume: bo
         id: "strong".into(),
         model: ResolvedModel {
             context_window: Some(65_536),
+            kind: "llamacpp".into(),
             ..model("cloud:strong", url, false)
         },
         tier: Tier::Strong,
@@ -323,6 +347,10 @@ impl Lab {
     fn subagent_requests(&self) -> Vec<String> {
         self.fake.subagent_models.lock().unwrap().clone()
     }
+
+    fn measurement_requests(&self) -> Vec<String> {
+        self.fake.measurement_requests.lock().unwrap().clone()
+    }
 }
 
 #[tokio::test]
@@ -455,6 +483,17 @@ async fn chunk_choice_is_bound_to_its_model_and_does_not_send_labelled_data() {
     assert!(ok, "{told}");
     lab.switch_to_local().await;
 
+    let lab = lab.restart();
+    lab.switch_to_local().await;
+    let before = lab.measurement_requests().len();
+    let (ok, report) = lab.resume_and_report("t2").await;
+    assert!(ok, "{report}");
+    assert!(
+        lab.measurement_requests()[before..]
+            .iter()
+            .any(|path| path == "/tokenize")
+    );
+
     let journal = lab.dir.path().join(".sessions/s.jsonl");
     let record_path = agents_dir(&journal).join("t1.json");
     let mut record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
@@ -469,7 +508,8 @@ async fn chunk_choice_is_bound_to_its_model_and_does_not_send_labelled_data() {
 
     let lab = lab.restart();
     lab.switch_to_local().await;
-    let before = lab.subagent_requests();
+    let chat_before = lab.subagent_requests();
+    let measurement_before = lab.measurement_requests();
     let refused = lab
         .session
         .resume_agent("t1", "go on".into())
@@ -477,5 +517,6 @@ async fn chunk_choice_is_bound_to_its_model_and_does_not_send_labelled_data() {
     assert!(refused.contains("session is local"), "{refused}");
     let (ok, report) = lab.resume_and_report("t2").await;
     assert!(!ok && report.contains("labelled"), "{report}");
-    assert_eq!(lab.subagent_requests(), before);
+    assert_eq!(lab.subagent_requests(), chat_before);
+    assert_eq!(lab.measurement_requests(), measurement_before);
 }
