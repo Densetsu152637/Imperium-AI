@@ -51,22 +51,36 @@ export const send = (ctx: SessionCtx) => (text: string, mode: SendMode, attachme
 };
 
 /** A slash command (`/init`, `/code-review`, `/security-review`): the daemon sends its built-in prompt as a user turn. */
-export const runBuiltin = (ctx: SessionCtx) => (command: BuiltinCommand, args: string) => {
+export const runBuiltin = (ctx: SessionCtx) => async (command: BuiltinCommand, args: string): Promise<boolean> => {
   const { client, selected } = ctx;
-  if (!client || !selected) return;
+  if (!client || !selected) return false;
   const params = builtinParams(selected, command, args);
   const caller = turnCaller(ctx, selected, client);
-  caller.call("session.builtin", params).catch((error: unknown) => {
+  try {
+    await caller.call("session.builtin", params);
+    return true;
+  } catch (error) {
     const stop = budgetStop(error);
     // A used-up budget that asks first: go ahead only when the user confirms.
-    if (stop?.action === "ask") {
-      void ctx
-        .confirm({ title: "Run past the budget?", body: stop.message, confirmLabel: "Run anyway", cancelLabel: "Don't run" })
-        .then((yes) => yes && caller.call("session.builtin", { ...params, confirm_budget: true }).catch(ctx.fail("Could not run the command")));
-    } else if (!stop || stop.action === "block") {
-      ctx.report(error, "Could not run the command");
+    if (stop?.action !== "ask") {
+      if (!stop || stop.action === "block") ctx.report(error, "Could not run the command");
+      return false;
     }
-  });
+    const confirmed = await ctx.confirm({
+      title: "Run past the budget?",
+      body: stop.message,
+      confirmLabel: "Run anyway",
+      cancelLabel: "Don't run",
+    });
+    if (!confirmed) return false;
+    return caller.call("session.builtin", { ...params, confirm_budget: true }).then(
+      () => true,
+      (retryError: unknown) => {
+        ctx.report(retryError, "Could not run the command");
+        return false;
+      },
+    );
+  }
 };
 
 /** Answers the selected session's budget question: send the waiting message anyway, or drop it. */

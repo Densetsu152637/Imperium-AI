@@ -1793,7 +1793,8 @@ App settings, the layout (panel sizes, closed panels, the selected environment a
 and the last-known sessions are files in `desktop/` inside Imperium's config folder, beside the
 daemon's `config.toml`, so they persist across updates and reinstalls. The workspace is always
 shown: while the daemon is away, a bar above it offers to start or reach it and the lists show
-the sessions as last seen.
+the sessions as last seen. Send is disabled with the reason “Imperium Core is not connected.”
+The draft stays in the composer and can be sent manually when the connection returns.
 
 ### Installing a mod (implemented)
 
@@ -2810,6 +2811,12 @@ The list follows `queue_changed`, so every window, detached panels included, sho
 queue, and it empties as messages are delivered. In the transcript a steered message is a user
 bubble with an accent edge where the agent read it, labelled *Steered*, or *Steered — N
 subagents paused* when it paused any.
+
+If the daemon refuses a message or a built-in slash command fails, the app shows the error
+and returns the draft and its attachment chips to the same session's empty composer. If
+newer text or attachments already occupy the composer, they stay in place and a notice
+offers **Restore failed draft** once the composer is empty. The action fills the composer
+for review. Use Send to retry. Failed drafts last for the life of the window.
 
 **Context breakdown (implemented):** the footer's context meter shows how full the root
 agent's context was on its latest model call, as a slim bar (amber from 70%, red from 90%) and

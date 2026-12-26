@@ -13,6 +13,7 @@
 // (`/<skill> [arguments]`) is sent as an ordinary message, which the daemon expands, and always
 // queued, since it starts a turn of its own.
 
+import { Notice } from "@imperium/ui";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ArrowUp, ListPlus, Mic, Paperclip, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
@@ -42,7 +43,6 @@ import {
   readyAttachments,
   removeChip,
   thumbnail,
-  type Chip,
 } from "../sessions/attachments";
 import { ComposerChips } from "../components/AttachmentChips";
 import { CommentList } from "../components/CommentList";
@@ -77,7 +77,17 @@ import {
   type PttEvent,
   type PttState,
 } from "../sessions/voice";
-import { canSend as canSendComposer, restoreAfterFailure, sendKeyLabel, shouldClearDraft } from "./composerSend";
+import {
+  canSend as canSendComposer,
+  failedDraftsKey,
+  isEmptyDraft,
+  NO_CHIPS,
+  NO_FAILED_DRAFTS,
+  restoreFailedDraft,
+  retainFailedDraft,
+  sendKeyLabel,
+  shouldClearDraft,
+} from "./composerSend";
 import { sequence } from "../shared/cell.ts";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
@@ -99,7 +109,7 @@ type Props = {
   /** The comments a send carried went through: drop them. */
   onCommentsSent?: (ids: number[]) => void;
   /** A slash command, with what followed it; without it (a subagent's view) it is an ordinary message. */
-  onCommand?: (command: BuiltinCommand, args: string) => void;
+  onCommand?: (command: BuiltinCommand, args: string) => Promise<boolean>;
   /** Text to put in the message box (a message branched from, to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
   /** The daemon is unreachable: Send is disabled and says why. */
@@ -113,7 +123,6 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 
 /** Matches the picker asks for at a time. */
 const MENTION_LIMIT = 8;
-const NO_CHIPS: Chip[] = [];
 
 export function Composer({
   sessionId,
@@ -133,6 +142,7 @@ export function Composer({
   const settings = useSettings();
   const [draft, setDraft] = useKept(draftKey, "");
   const [chips, setChips] = useKept(`${draftKey}:chips`, NO_CHIPS);
+  const [failedDrafts] = useKept(failedDraftsKey(draftKey), NO_FAILED_DRAFTS);
   const [dragging, setDragging] = useState(false);
   const [ptt, setPtt] = useState<PttState>({ phase: "idle" });
   const [now, setNow] = useState(Date.now());
@@ -458,37 +468,34 @@ export function Composer({
   const send = (mode: SendMode = "queue") => {
     if (!canSendComposer(ready, offline)) return;
     const slash = chips.length === 0 && comments.length === 0 ? parseSlash(draft) : null;
-    if (slash && onCommand) {
-      onCommand(builtinOf(slash.command), slash.rest);
-    } else {
-      // A skill starts a turn of its own, so it is queued even when asked to steer.
-      const invokes = comments.length === 0 && skillInvocation(draft, skills ?? []) !== null;
-      const text = composeWithComments(comments, composeMessage(draft, chips));
-      const result = onSend(text, invokes ? "queue" : mode, readyAttachments(chips));
-      // The comments leave with the message once it went through; a failed send keeps them.
-      if (comments.length > 0) {
-        const ids = comments.map((comment) => comment.id);
-        void Promise.resolve(result).then((ok) => {
-          if (ok !== false) onCommentsSent?.(ids);
-        }, () => undefined);
-      }
-      // A send that failed gives the message back, unless something new was typed meanwhile:
-      // the message box never loses text silently (FIX-SEND).
-      const sentDraft = draft;
-      const sentChips = chips;
-      // The setters are bound to the session it was sent from, shown or not.
-      const restore = () => {
-        setDraft((current) => restoreAfterFailure(current, sentDraft, true));
-        setChips((current) => restoreAfterFailure(current, sentChips, true));
-      };
-      void Promise.resolve(result).then((ok) => {
-        if (!shouldClearDraft(ok)) restore();
-      }, restore);
-    }
+    const sent = { text: draft, chips };
+    const result = slash && onCommand
+      ? onCommand(builtinOf(slash.command), slash.rest)
+      : sendMessage(mode);
     setDraft("");
     setChips([]);
+    const retain = () => retainFailedDraft(kept, draftKey, sent);
+    void Promise.resolve(result).then((ok) => {
+      if (!shouldClearDraft(ok)) retain();
+    }, retain);
   };
 
+  const sendMessage = (mode: SendMode) => {
+    // A skill starts a turn of its own, so it is queued even when asked to steer.
+    const invokes = comments.length === 0 && skillInvocation(draft, skills ?? []) !== null;
+    const text = composeWithComments(comments, composeMessage(draft, chips));
+    const result = onSend(text, invokes ? "queue" : mode, readyAttachments(chips));
+    // The comments leave with the message once it went through; a failed send keeps them.
+    if (comments.length > 0) {
+      const ids = comments.map((comment) => comment.id);
+      void Promise.resolve(result).then((ok) => {
+        if (ok !== false) onCommentsSent?.(ids);
+      }, () => undefined);
+    }
+    return result;
+  };
+
+  const canRestore = isEmptyDraft({ text: draft, chips });
   const recording = ptt.phase === "recording";
   return (
     <div
@@ -526,6 +533,26 @@ export function Composer({
             </>
           )}
         </div>
+      )}
+      {failedDrafts.length > 0 && (
+        <Notice
+          tone="warn"
+          title={failedDrafts.length === 1 ? "Failed draft saved" : `${failedDrafts.length} failed drafts saved`}
+          action={
+            <button
+              className="small"
+              type="button"
+              disabled={!canRestore}
+              onClick={() => {
+                if (restoreFailedDraft(kept, draftKey)) field.current?.focus();
+              }}
+            >
+              Restore failed draft
+            </button>
+          }
+        >
+          {!canRestore && "Send or clear your current draft to restore the failed draft."}
+        </Notice>
       )}
       <CommentList comments={comments} onRemove={(id) => onRemoveComment?.(id)} />
       <ComposerChips

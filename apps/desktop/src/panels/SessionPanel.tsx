@@ -95,7 +95,7 @@ type Props = {
   /** Sends a message: `queue` starts a turn, or waits while one runs; `steer` joins the running turn. */
   onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void | Promise<boolean | void>;
   /** A slash command: has the daemon send its built-in prompt (`session.builtin`). */
-  onCommand?: (command: BuiltinCommand, args: string) => void;
+  onCommand?: (command: BuiltinCommand, args: string) => Promise<boolean>;
   /** Edits, removes, or steers a queued message (`session.queue`). */
   onChangeQueued: (id: string, change: QueueChange) => void;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
@@ -532,7 +532,7 @@ export function SessionPanel({
         onCommentsSent={(ids) => commentStore.drop(sessionId, ids)}
         onCommand={onCommand && ((command, args) => {
           follow.resume();
-          onCommand(command, args);
+          return onCommand(command, args);
         })}
         prefill={prefill}
         offline={offline}
