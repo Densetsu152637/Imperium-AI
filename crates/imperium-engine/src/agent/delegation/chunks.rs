@@ -11,6 +11,7 @@ impl Agent {
         brief: impl Future<Output = String> + Send + 'static,
         shown: String,
         model: ResolvedModel,
+        user_chose_model: bool,
         gate: Option<Arc<Semaphore>>,
         replay_key: (String, crate::ReplayRole),
     ) -> (String, JoinHandle<TaskReport>) {
@@ -29,6 +30,9 @@ impl Agent {
             false,
             "leaf".into(),
         );
+        if user_chose_model {
+            self.shared.agents.set_chosen(&task_id, &agent.model.spec);
+        }
         agent.labelled = self.labelled;
         let spawned = json!({"task_id": task_id, "brief": &shown, "model": agent.model.spec});
         agent.shown = Some(shown);
@@ -190,7 +194,7 @@ impl Agent {
                 args.artefact_id
             ));
         };
-        let model = self.chunk_model()?;
+        let (model, user_chose_model) = self.chunk_model()?;
         self.refuse_hosted_if_labelled(&model)?;
         let window = self.known_window(&model);
         // A chunk must leave the chunk agent room for its brief and its answer.
@@ -236,6 +240,7 @@ impl Agent {
                 std::future::ready(brief),
                 shown,
                 model.clone(),
+                user_chose_model,
                 Some(Arc::clone(&self.shared.chunk_gate)),
                 (
                     args.brief.clone(),
@@ -261,6 +266,7 @@ impl Agent {
             brief,
             shown,
             model,
+            user_chose_model,
             None,
             (reduce.clone(), crate::ReplayRole::Reduce { chunks: total }),
         );
@@ -271,8 +277,9 @@ impl Agent {
         ))
     }
 
-    /// The default-tier route for the chunk workers and their reducer.
-    fn chunk_model(&self) -> Result<ResolvedModel, String> {
+    /// The default-tier route for the chunk workers and their reducer, and whether the
+    /// user chose the resolved model for this task.
+    fn chunk_model(&self) -> Result<(ResolvedModel, bool), String> {
         let named_rule = crate::model::NamedRule {
             catalog: &self.shared.catalog,
             routing: &self.shared.routing,
@@ -296,7 +303,15 @@ impl Agent {
         if let Some(why) = named_rule.left_location(&routed, confined, request) {
             return Err(why.to_string());
         }
-        Ok(routed.model)
+        let user_chose_model = crate::model::chosen_by_user(
+            named_rule.catalog,
+            named_rule.routing,
+            named_rule.session,
+            request,
+            named_rule.users_choice,
+            &routed.model.spec,
+        );
+        Ok((routed.model, user_chose_model))
     }
 }
 

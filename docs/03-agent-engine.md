@@ -979,6 +979,11 @@ once all chunks finish, and its task id is the only one to collect. Each report 
 60 % of the reduce model's window (32,768 tokens when unknown) and marked when truncated. The
 root sees only reports.
 
+When a matching user routing rule chooses the hosted model, the session records that choice for
+each chunk agent and the reducer. After the root switches to a local model, those agents can
+receive follow-ups or resume on their recorded model, including after a daemon restart.
+Automatically routed hosted agents cannot continue after the switch. Labelled data stays local.
+
 Delegation must not burn tokens while subagents work.
 
 - `spawn_agent` (a built-in tool) creates a **Task** and returns immediately with a task ID.
