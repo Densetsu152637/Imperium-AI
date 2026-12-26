@@ -139,7 +139,12 @@ impl Agent {
     /// agent's window is saved in the session's results folder, and the conversation keeps its
     /// first and last lines and the path (`harness.result_spill`). Every agent is covered; the
     /// exempt tools and a failed save leave the result as it is.
-    pub(in crate::agent) fn guard_result(&self, call: &ToolCall, output: String, window: u64) -> String {
+    pub(in crate::agent) fn guard_result(
+        &self,
+        call: &ToolCall,
+        output: String,
+        window: u64,
+    ) -> String {
         if self.fills_window(&output, window) {
             return self.guard_input(output, window);
         }
@@ -208,24 +213,8 @@ impl Agent {
             String::new()
         };
         let chunks = artefacts::split(&text, chunk_tokens);
-        if chunks.len() > MAX_CHUNKS {
-            return Err(format!(
-                "that would make {} chunks and one call allows {MAX_CHUNKS}; raise chunk_tokens",
-                chunks.len()
-            ));
-        }
-        let used = self.shared.chunk_agents.load(Ordering::Relaxed);
-        if used + chunks.len() > MAX_CHUNK_AGENTS {
-            return Err(format!(
-                "this session has started {used} chunk agents and may start {MAX_CHUNK_AGENTS} in \
-                 all; this call would add {}",
-                chunks.len()
-            ));
-        }
-        self.shared
-            .chunk_agents
-            .fetch_add(chunks.len(), Ordering::Relaxed);
         let total = chunks.len();
+        self.reserve_chunks(total)?;
         let artefact = args.artefact_id;
         let mut started = Vec::new();
         for (index, chunk) in chunks.into_iter().enumerate() {
@@ -275,6 +264,24 @@ impl Agent {
             "started {list}, one per chunk of {artefact} ({total} chunks), and {reduce_id}, which \
              merges their reports{note}; call await_tasks with task_ids [\"{reduce_id}\"]"
         ))
+    }
+
+    /// Checks and records the chunk agents started by this delegation.
+    fn reserve_chunks(&self, total: usize) -> Result<(), String> {
+        if total > MAX_CHUNKS {
+            return Err(format!(
+                "that would make {total} chunks and one call allows {MAX_CHUNKS}; raise chunk_tokens"
+            ));
+        }
+        let used = self.shared.chunk_agents.load(Ordering::Relaxed);
+        if used + total > MAX_CHUNK_AGENTS {
+            return Err(format!(
+                "this session has started {used} chunk agents and may start {MAX_CHUNK_AGENTS} in \
+                 all; this call would add {total}"
+            ));
+        }
+        self.shared.chunk_agents.fetch_add(total, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The default-tier route for the chunk workers and their reducer, and whether the

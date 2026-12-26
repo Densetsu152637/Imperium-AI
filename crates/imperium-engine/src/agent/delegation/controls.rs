@@ -206,7 +206,10 @@ impl Agent {
     /// `request_clarification`: pauses for the user's answer about one missing parameter. The
     /// question goes through the same prompt as `ask_user`; unlike there, an empty answer or a
     /// timeout is not a recommendation to take, so the agent is told not to guess.
-    pub(in crate::agent) async fn request_clarification(&self, arguments: &str) -> Result<String, String> {
+    pub(in crate::agent) async fn request_clarification(
+        &self,
+        arguments: &str,
+    ) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Args {
             missing_parameter: String,
@@ -361,7 +364,11 @@ impl Agent {
     }
 
     /// `steer_agent` and `queue_agent`: a message for one of this agent's running subagents.
-    pub(in crate::agent) fn message_agent(&self, arguments: &str, steer: bool) -> Result<String, String> {
+    pub(in crate::agent) fn message_agent(
+        &self,
+        arguments: &str,
+        steer: bool,
+    ) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Args {
             agent_id: String,
@@ -451,7 +458,10 @@ impl Agent {
     }
 
     /// Waits for subagents without calling the model, then returns their reports.
-    pub(in crate::agent) async fn await_tasks(&mut self, arguments: &str) -> Result<String, String> {
+    pub(in crate::agent) async fn await_tasks(
+        &mut self,
+        arguments: &str,
+    ) -> Result<String, String> {
         #[derive(Deserialize, Default)]
         struct Args {
             #[serde(default)]

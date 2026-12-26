@@ -193,9 +193,9 @@ impl Shared {
 
 #[cfg(test)]
 mod label_tests {
-    use super::*;
     use super::retry::transcript_digest;
     use super::task::stopped_on_cancel;
+    use super::*;
 
     fn model(local: bool) -> ResolvedModel {
         ResolvedModel {

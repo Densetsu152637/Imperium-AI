@@ -4,7 +4,10 @@ use super::harness::{SpawnBudget, SubHarness};
 use super::retry::{Retry, claude_alias_tier, named_agent, parse_file_tier, task_request};
 
 impl Agent {
-    pub(in crate::agent) async fn spawn_agent(&mut self, arguments: &str) -> Result<String, String> {
+    pub(in crate::agent) async fn spawn_agent(
+        &mut self,
+        arguments: &str,
+    ) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Args {
             brief: String,

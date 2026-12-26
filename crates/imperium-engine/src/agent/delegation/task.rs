@@ -148,7 +148,13 @@ pub(super) async fn run_subagent(
         text.push_str("\n\n");
         text.push_str(&guidance);
     }
-    let mut outcome = agent.run_turn(text, None).await;
+    let outcome = agent.run_turn(text, None).await;
+    let outcome = run_followups(&mut agent, outcome).await;
+    finish_subagent(agent, outcome, wants_result, noted, spec).await
+}
+
+/// Runs work queued for the subagent before it reports.
+async fn run_followups(agent: &mut Agent, mut outcome: TurnOutcome) -> TurnOutcome {
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
     while !outcome.paused
@@ -174,7 +180,7 @@ pub(super) async fn run_subagent(
     // A takeover (escalation) queued for this task continues it as the next turn, under the
     // profile the user bound: same conversation, model, mode and budget, tools never widened.
     while !outcome.paused
-        && let Some((takeover, profile)) = shared.escalation.take_pending(&id)
+        && let Some((takeover, profile)) = agent.shared.escalation.take_pending(&agent.id)
     {
         agent.apply_takeover(&profile);
         let next = agent
@@ -201,45 +207,26 @@ pub(super) async fn run_subagent(
         .as_ref()
         .map(|sub| sub.harness.program.name.clone());
     outcome = stopped_on_cancel(outcome, harness.as_deref(), cancelled, queued);
+    outcome
+}
+
+/// Collects the final result and records how the task ended.
+async fn finish_subagent(
+    mut agent: Agent,
+    mut outcome: TurnOutcome,
+    wants_result: bool,
+    noted: u64,
+    spec: String,
+) -> TaskReport {
+    let shared = Arc::clone(&agent.shared);
+    let id = agent.id.clone();
     // A report the task owes is asked for until it is accepted or its repairs are used up.
     report::collect(&mut agent, &mut outcome).await;
     // A structured result the final message ends with is read, and asked for again while broken.
     let result = result::settle(&mut agent, &mut outcome, wants_result).await;
     report::conclude(&agent, &mut outcome);
     if outcome.paused {
-        // Paused for the user's steering message to the root: what still waited for it goes
-        // back to the root in its status, and its state is kept to resume from.
-        let waiting = agent.inbox().close_and_drain();
-        if !waiting.is_empty() {
-            outcome
-                .text
-                .push_str("\nMessages for it that were not delivered:");
-            for message in waiting {
-                outcome
-                    .text
-                    .push_str(&format!("\n- {}", truncate(&message.text, 300)));
-            }
-        }
-        shared.inboxes.close(&id);
-        agent.checkpoint();
-        shared.emitter.emit(
-            &id,
-            SessionEvent::TaskPaused {
-                task_id: id.clone(),
-                progress: truncate(&outcome.text, EVENT_OUTPUT_CHARS),
-                at_ms: Some(imperium_api::time::unix_ms()),
-            },
-        );
-        return TaskReport {
-            task_id: id,
-            model: spec,
-            ok: false,
-            paused: true,
-            report: truncate(&outcome.text, REPORT_CHARS),
-            unfinished: false,
-            transcript: String::new(),
-            budget_stopped: false,
-        };
+        return pause_task(&agent, outcome, spec);
     }
     shared.inboxes.close(&id);
     agent.checkpoint();
@@ -312,6 +299,45 @@ pub(super) async fn run_subagent(
         unfinished: outcome.unfinished && !outcome.ok,
         transcript: transcript_digest(agent.messages()),
         budget_stopped: agent.budget_stopped,
+    }
+}
+
+/// Checkpoints a paused task and reports the messages still waiting for it.
+fn pause_task(agent: &Agent, mut outcome: TurnOutcome, spec: String) -> TaskReport {
+    let shared = &agent.shared;
+    let id = agent.id.clone();
+    // Paused for the user's steering message to the root: what still waited for it goes
+    // back to the root in its status, and its state is kept to resume from.
+    let waiting = agent.inbox().close_and_drain();
+    if !waiting.is_empty() {
+        outcome
+            .text
+            .push_str("\nMessages for it that were not delivered:");
+        for message in waiting {
+            outcome
+                .text
+                .push_str(&format!("\n- {}", truncate(&message.text, 300)));
+        }
+    }
+    shared.inboxes.close(&id);
+    agent.checkpoint();
+    shared.emitter.emit(
+        &id,
+        SessionEvent::TaskPaused {
+            task_id: id.clone(),
+            progress: truncate(&outcome.text, EVENT_OUTPUT_CHARS),
+            at_ms: Some(imperium_api::time::unix_ms()),
+        },
+    );
+    TaskReport {
+        task_id: id,
+        model: spec,
+        ok: false,
+        paused: true,
+        report: truncate(&outcome.text, REPORT_CHARS),
+        unfinished: false,
+        transcript: String::new(),
+        budget_stopped: false,
     }
 }
 
