@@ -650,6 +650,10 @@ impl Inner {
             }
             _ => HostKey::Shared,
         };
+        self.start_host(key).await
+    }
+
+    async fn start_host(&self, key: HostKey) -> Result<Arc<ProcessHost>, String> {
         // The profile that older versions kept straight under the folder is moved before a
         // shared one starts, and never replaced by a fresh one: sign-ins would be lost.
         if key == HostKey::Shared {

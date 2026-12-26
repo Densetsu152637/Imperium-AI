@@ -1,0 +1,243 @@
+//! Tracks the Linux cgroup or polled process tree and owns its stop path.
+
+use rustix::process::{Pid, Signal};
+use std::os::fd::OwnedFd;
+use tokio::io::unix::AsyncFd;
+
+use super::*;
+
+pub(crate) struct Monitor {
+    pub(super) os: Arc<UnitOs>,
+    pub(super) watch: Option<AsyncFd<OwnedFd>>,
+    /// The fallback's view of the unit: every process seen in it, with its start time. A
+    /// descendant that left the group (`setsid`, `setpgid`) or outlived its parent stays tracked
+    /// through it, and a reused process id (another start time) is not mistaken for it.
+    pub(super) known: HashMap<i32, u64>,
+}
+
+impl Monitor {
+    pub(crate) fn interval(&self) -> Duration {
+        match self.os.kind {
+            Kind::Cgroup(_) => CGROUP_SAMPLE,
+            Kind::Fallback { .. } => POLL,
+        }
+    }
+
+    pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
+        let caps = self.os.caps();
+        let os = Arc::clone(&self.os);
+        match &os.kind {
+            Kind::Cgroup(cgroup) => {
+                // A unit whose use cannot be read is stopped, not left unmeasured.
+                if cgroup.read("memory.current").is_err() {
+                    return Some((Limit::Unmeasured, 0));
+                }
+                let _ = self.os.usage();
+                // The kernel stops a memory overrun itself (oom.group); a refused fork only fails
+                // the fork, so the daemon stops the unit.
+                self.cgroup_limit(cgroup)
+            }
+            Kind::Fallback { pgid } => {
+                let pgid = *pgid;
+                let tree = self.members(pgid);
+                let mut memory = 0_u64;
+                for member in &tree {
+                    match member.memory {
+                        Some(bytes) => memory += bytes,
+                        None if caps.memory_bytes.is_some() => return Some((Limit::Unmeasured, 0)),
+                        None => {}
+                    }
+                }
+                let processes = u32::try_from(tree.len()).unwrap_or(u32::MAX);
+                let tasks: u32 = tree.iter().map(|member| member.threads).sum();
+                self.os.shared.sample(memory, processes, tasks);
+                if let Some(cap) = caps.memory_bytes.filter(|&cap| memory > cap) {
+                    return Some((Limit::Memory, cap));
+                }
+                if let Some(cap) = caps.processes.filter(|&cap| processes > cap) {
+                    return Some((Limit::Processes, u64::from(cap)));
+                }
+                if let Some(cap) = caps.tasks.filter(|&cap| tasks > cap) {
+                    return Some((Limit::Tasks, u64::from(cap)));
+                }
+                None
+            }
+        }
+    }
+
+    /// What the unit's event counters show stopped it, if anything.
+    fn cgroup_limit(&self, cgroup: &UnitCgroup) -> Option<(Limit, u64)> {
+        let caps = self.os.caps();
+        let memory = cgroup.read("memory.events").unwrap_or_default();
+        if field(&memory, "oom_kill").unwrap_or(0) > 0 {
+            // The unit's own limit counts in its `oom`; an ancestor's (the session or the total)
+            // does not.
+            return Some(if field(&memory, "oom").unwrap_or(0) > 0 {
+                (Limit::Memory, caps.memory_bytes.unwrap_or(0))
+            } else if self.os.in_session {
+                (Limit::SessionMemory, 0)
+            } else {
+                (Limit::TotalMemory, 0)
+            });
+        }
+        let refused = cgroup
+            .read("pids.events")
+            .ok()
+            .and_then(|text| field(&text, "max"))
+            .unwrap_or(0);
+        (refused > 0).then(|| (Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)))
+    }
+
+    /// The fallback unit's processes: its group, every process seen in it before that still
+    /// runs, and all their descendants (by parent id).
+    fn members(&mut self, pgid: i32) -> Vec<Member> {
+        let table = proc_table();
+        let mut set: HashSet<i32> = table
+            .iter()
+            .filter(|(_, stat)| stat.pgrp == pgid)
+            .map(|(&pid, _)| pid)
+            .collect();
+        for (pid, start) in &self.known {
+            if table.get(pid).is_some_and(|stat| stat.start == *start) {
+                set.insert(*pid);
+            }
+        }
+        loop {
+            let before = set.len();
+            for (&pid, stat) in &table {
+                if set.contains(&stat.ppid) {
+                    set.insert(pid);
+                }
+            }
+            if set.len() == before {
+                break;
+            }
+        }
+        self.known = set
+            .iter()
+            .filter_map(|pid| Some((*pid, table.get(pid)?.start)))
+            .collect();
+        set.into_iter()
+            .filter_map(|pid| {
+                let stat = table.get(&pid)?;
+                Some(Member {
+                    pid,
+                    start: stat.start,
+                    threads: stat.threads,
+                    memory: memory_of(pid),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn changed(&mut self) {
+        let Some(watch) = &self.watch else {
+            return std::future::pending().await;
+        };
+        let failed = match watch.readable().await {
+            Ok(mut guard) => {
+                // Drain the events; what changed is read from the files themselves.
+                let mut buf = [0_u8; 1024];
+                while rustix::io::read(watch.get_ref(), &mut buf[..]).is_ok_and(|n| n > 0) {}
+                guard.clear_ready();
+                false
+            }
+            Err(_) => true,
+        };
+        if failed {
+            self.watch = None;
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub(crate) fn kill(&mut self) {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
+            Kind::Cgroup(cgroup) => cgroup.kill(),
+            Kind::Fallback { pgid } => {
+                let pgid = *pgid;
+                // Called only while the leader is unreaped: the group id is still its own.
+                if let Some(group) = Pid::from_raw(pgid) {
+                    let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                }
+                // And the members that left the group.
+                for member in self.members(pgid) {
+                    kill_checked(member.pid, member.start);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn after_exit(&mut self) -> Option<(Limit, u64)> {
+        let os = Arc::clone(&self.os);
+        let Kind::Cgroup(cgroup) = &os.kind else {
+            return None;
+        };
+        let _ = self.os.usage();
+        self.cgroup_limit(cgroup)
+    }
+
+    /// Whether any process of the unit is left.
+    pub(crate) fn alive(&mut self) -> bool {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
+            Kind::Cgroup(cgroup) => !cgroup.procs().is_empty(),
+            Kind::Fallback { pgid } => {
+                let pgid = *pgid;
+                !self.members(pgid).is_empty()
+            }
+        }
+    }
+
+    pub(crate) async fn kill_remaining(&mut self) {
+        let os = Arc::clone(&self.os);
+        match &os.kind {
+            Kind::Cgroup(cgroup) => {
+                cgroup.kill();
+                for _ in 0..100 {
+                    if cgroup.procs().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            Kind::Fallback { pgid } => {
+                // The leader is reaped, so ids could in principle be reused: each member is
+                // signalled through a pidfd whose start time still matches.
+                let pgid = *pgid;
+                for _ in 0..50 {
+                    let members = self.members(pgid);
+                    if members.is_empty() {
+                        break;
+                    }
+                    for member in members {
+                        kill_checked(member.pid, member.start);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Kills `pid` through a pidfd, only if it is still the process that started at `start`.
+fn kill_checked(pid: i32, start: u64) {
+    let Some(id) = Pid::from_raw(pid) else {
+        return;
+    };
+    let Ok(fd) = rustix::process::pidfd_open(id, rustix::process::PidfdFlags::empty()) else {
+        return;
+    };
+    // The pidfd pins this process: if its start time matches now, the signal reaches it.
+    if proc_stat(pid).is_some_and(|stat| stat.start == start) {
+        let _ = rustix::process::pidfd_send_signal(&fd, Signal::KILL);
+    }
+}
+
+struct Member {
+    pid: i32,
+    start: u64,
+    threads: u32,
+    /// PSS, or RSS where PSS cannot be read; `None` when neither can, for a running process.
+    memory: Option<u64>,
+}
