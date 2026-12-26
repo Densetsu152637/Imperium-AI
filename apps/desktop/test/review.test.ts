@@ -164,12 +164,33 @@ test("Show diff minimally reveals the pane above or below a scrolling rail when 
   assert.equal(reviewRailOffset(rail, { top: 60, bottom: 252 }, { top: 113, bottom: 143 }, { top: 150, bottom: 168 }), 0);
 });
 
-test("Show diff reveals the filename and changed line in a pane taller than its rail", () => {
+test("Show diff moves a tall pane only enough to reveal the destination pair with margin", () => {
   const rail = { top: 100, bottom: 250 };
   const pane = { top: -50, bottom: 400 };
-  const name = { top: 270, bottom: 300 };
-  const line = { top: 322, bottom: 340 };
-  assert.equal(reviewRailOffset(rail, pane, name, line), revealOffset(rail, name, line));
-  const distant = { top: 412, bottom: 430 };
-  assert.equal(distant.bottom - reviewRailOffset(rail, { ...pane, bottom: 490 }, name, distant), rail.bottom - LINE_MARGIN);
+  assert.equal(reviewRailOffset(rail, pane, { top: 200, bottom: 220 }, { top: 235, bottom: 255 }), 13);
+  assert.equal(reviewRailOffset(rail, pane, { top: 96, bottom: 116 }, { top: 142, bottom: 162 }), -12);
+  assert.equal(reviewRailOffset(rail, pane, { top: 200, bottom: 220 }, { top: 230, bottom: 249 }), 0);
+  assert.equal(reviewRailOffset({ top: 100, bottom: 140 }, pane, { top: 99, bottom: 117 }, { top: 120, bottom: 139 }), -1);
+});
+
+test("Show diff prioritizes the changed line when its filename cannot also fit", () => {
+  const rail = { top: 100, bottom: 250 };
+  const pane = { top: -50, bottom: 490 };
+  const filename = { top: 270, bottom: 300 };
+  const line = { top: 412, bottom: 430 };
+  assert.equal(line.bottom - reviewRailOffset(rail, pane, filename, line), rail.bottom - LINE_MARGIN);
+});
+
+test("Show diff includes the actual divider bounds when a move can expose both pane and divider", () => {
+  const rail = { top: 100, bottom: 500 };
+  const pane = { top: 540, bottom: 732 };
+  const name = { top: 590, bottom: 620 };
+  const line = { top: 633, bottom: 651 };
+  const below = { top: 728, bottom: 736 };
+  assert.equal(below.bottom - reviewRailOffset(rail, pane, name, line, below), rail.bottom);
+  const above = { top: -184, bottom: -176 };
+  const shownAbove = reviewRailOffset(rail, { top: -180, bottom: 12 }, { top: -95, bottom: -65 }, { top: -50, bottom: -32 }, above);
+  assert.equal(above.top - shownAbove, rail.top);
+  assert.equal(reviewRailOffset(rail, { top: 120, bottom: 520 }, { top: 504, bottom: 515 }, { top: 515, bottom: 520 }, { top: 516, bottom: 524 }), 20);
+  assert.equal(reviewRailOffset(rail, { top: 320, bottom: 512 }, { top: 370, bottom: 390 }, { top: 404, bottom: 421 }, { top: 508, bottom: 516 }), 0);
 });

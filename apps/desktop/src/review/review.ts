@@ -75,13 +75,29 @@ export function revealOffset(view: Edges, name: Edges, line: Edges): number {
   return toName + Math.max(0, line.bottom - toName + LINE_MARGIN - view.bottom);
 }
 
+const height = ({ top, bottom }: Edges): number => bottom - top;
+
+function nearestOffset(view: Edges, target: Edges): number {
+  if (target.top < view.top) return target.top - view.top;
+  return Math.max(0, target.bottom - view.bottom);
+}
+
 /**
- * Reveal a linked Review pane in a scrolling rail. When the pane is taller than the rail,
- * the filename and changed line are the target, with the changed line taking priority.
+ * Reveal a linked Review destination without moving an already visible filename and line.
+ * Fit the pane and its active divider when possible. For a taller pane, move only enough to
+ * reveal the filename and changed line with margin, prioritizing the line if both cannot fit.
  */
-export function reviewRailOffset(view: Edges, panel: Edges, name: Edges, line: Edges): number {
+export function reviewRailOffset(view: Edges, panel: Edges, name: Edges, line: Edges, divider?: Edges): number {
   if (name.top >= view.top && line.bottom <= view.bottom) return 0;
-  if (panel.bottom - panel.top > view.bottom - view.top) return revealOffset(view, name, line);
-  if (panel.top < view.top) return panel.top - view.top;
-  return Math.max(0, panel.bottom - view.bottom);
+  const room = height(view);
+  if (height(panel) <= room) {
+    const withDivider = divider
+      ? { top: Math.min(panel.top, divider.top), bottom: Math.max(panel.bottom, divider.bottom) }
+      : panel;
+    return nearestOffset(view, height(withDivider) <= room ? withDivider : panel);
+  }
+  const pair = { top: name.top, bottom: line.bottom };
+  const target = height(pair) <= room ? pair : line;
+  const margin = Math.max(0, Math.min(LINE_MARGIN, (room - height(target)) / 2));
+  return nearestOffset(view, { top: target.top - margin, bottom: target.bottom + margin });
 }

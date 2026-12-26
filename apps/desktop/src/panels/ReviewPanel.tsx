@@ -157,7 +157,11 @@ function showRow(row: Element | null | undefined): void {
     const lineBox = line.getBoundingClientRect();
     const headingBox = heading.getBoundingClientRect();
     const visibleHeading = headingBox.top >= body.top && headingBox.bottom <= body.bottom ? headingBox : lineBox;
-    const offset = reviewRailOffset(bounds, pane.getBoundingClientRect(), visibleHeading, lineBox);
+    const cell = pane.parentElement;
+    const grip = [cell, cell?.previousElementSibling]
+      .map((candidate) => candidate?.querySelector(":scope > .divider-column")?.getBoundingClientRect())
+      .find((rect) => rect && rect.width > 0 && rect.height > 0);
+    const offset = reviewRailOffset(bounds, pane.getBoundingClientRect(), visibleHeading, lineBox, grip);
     if (offset) rail.scrollBy({ top: offset, behavior: "instant" });
   });
 }
