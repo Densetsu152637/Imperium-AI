@@ -196,3 +196,62 @@ fn a_post_install_validation_failure_preserves_the_pause_through_later_clears() 
         expected
     );
 }
+
+#[test]
+fn a_failed_intent_promotion_survives_reopen_and_an_independent_clear() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    let first_pause = BTreeMap::from([("first".into(), RecoveryPause::DeviceLost)]);
+    let second_pause = BTreeMap::from([("second".into(), RecoveryPause::CrashBurst)]);
+    let mut both = first_pause.clone();
+    both.extend(second_pause.clone());
+    store
+        .pause("first".into(), RecoveryPause::DeviceLost)
+        .unwrap();
+    store
+        .pause("second".into(), RecoveryPause::CrashBurst)
+        .unwrap();
+
+    store.boundary = Some(Box::new(|boundary| {
+        if boundary == Boundary::VerifyReplacement(SnapshotName::Paused) {
+            return Err(io::Error::other("synthetic first clear validation failure"));
+        }
+        Ok(())
+    }));
+    let error = store.clear("first", || false).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "synthetic first clear validation failure"
+    );
+    let mut reopened = RecoveryStore::open(data.path()).unwrap();
+    assert_eq!(reopened.paused, second_pause);
+    assert_eq!(reopened.clearing, first_pause);
+    assert_eq!(reopened.records(), both);
+
+    reopened.after_install = Some(Box::new(|name, records| {
+        if name == SnapshotName::Paused
+            && records.contains_key("first")
+            && records.contains_key("second")
+        {
+            return Err(io::Error::other(
+                "synthetic outstanding intent promotion sync failure",
+            ));
+        }
+        Ok(())
+    }));
+    let error = reopened.clear("second", || false).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "synthetic outstanding intent promotion sync failure"
+    );
+    assert_eq!(reopened.paused, both);
+    assert_eq!(reopened.clearing, first_pause);
+
+    let mut reopened = RecoveryStore::open(data.path()).unwrap();
+    assert_eq!(reopened.records(), both);
+    assert_eq!(reopened.clearing, first_pause);
+    reopened.clear("second", || false).unwrap();
+    let reopened = RecoveryStore::open(data.path()).unwrap();
+    assert_eq!(reopened.paused, first_pause);
+    assert!(reopened.clearing.is_empty());
+}
