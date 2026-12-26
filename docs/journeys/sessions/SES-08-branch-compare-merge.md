@@ -27,7 +27,7 @@ Edge and error branches
 | 3 | A branch fails (model error, budget) | That branch shows its failure; others continue |
 | 5 | Merge conflicts | Dialog lists conflicting files; Merge disabled or asks how to resolve |
 | 5 | No worktree on the branch | "Merge into source..." not offered |
-| 6 | Session busy | Merge link disabled (`session.busy`) |
+| 5 | Branch turn running | Tab to "Merge into source…" and read "Wait for the current turn to finish before merging." Enter, Space and a pointer click leave the dialog closed. After the turn finishes, activate the same control and the merge dialog opens |
 | 6 | Daemon error | Danger notice in the dialog; nothing applied |
 
 Accessibility per step
@@ -44,4 +44,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
-- 2026-12-26 APP-638 makes the explanation for "Merge into source…" available on keyboard focus in step 5.
+- 2026-12-26 APP-638 makes the "Merge into source…" explanation available on keyboard focus, including while the branch is busy.

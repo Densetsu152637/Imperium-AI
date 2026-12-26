@@ -82,8 +82,17 @@ export function SessionNotes({ session, titleOf = () => null, onOpenSession, onV
             </button>
           )}
           {onMerge && !archived && session.summary.worktrees.length > 0 && (
-            <Tooltip text="Apply this branch's file changes to the session it was branched from">
-              <button type="button" className="link" onClick={onMerge} disabled={session.busy}>
+            <Tooltip text={session.busy
+              ? "Wait for the current turn to finish before merging."
+              : "Apply this branch's file changes to the session it was branched from"}>
+              <button
+                type="button"
+                className="link"
+                aria-disabled={session.busy}
+                onClick={() => {
+                  if (!session.busy) onMerge();
+                }}
+              >
                 Merge into source…
               </button>
             </Tooltip>
