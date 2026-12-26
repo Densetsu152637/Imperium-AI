@@ -178,11 +178,15 @@ impl Config {
     /// Merges layers in order: later layers override earlier ones key by key; arrays and
     /// other non-table values are replaced whole.
     pub fn from_layers(layers: impl IntoIterator<Item = Layer>) -> Self {
-        let layers: Vec<Layer> = layers.into_iter().collect();
+        let mut warnings = Vec::new();
+        let layers: Vec<Layer> = layers
+            .into_iter()
+            .map(|layer| without_inline_server_caps(layer, &mut warnings))
+            .collect();
         let mut config = Config {
             merged: Table::new(),
             origins: BTreeMap::new(),
-            warnings: Vec::new(),
+            warnings,
             layers: layers.clone(),
         };
         for layer in layers {
@@ -389,6 +393,24 @@ fn record_leaves(
 /// The sections of the app layer that hold one entry per model.
 const APP_SECTIONS: [&[&str]; 2] = [&["runtime", "llamacpp", "models"], &["models", "overrides"]];
 
+fn without_inline_server_caps(mut layer: Layer, warnings: &mut Vec<String>) -> Layer {
+    if !matches!(layer.source, Source::User(_))
+        && let Some(servers) = section_mut(&mut layer.table, &["mcp", "servers"])
+    {
+        for (name, value) in servers {
+            if let Some(server) = value.as_table_mut()
+                && server.remove("limits").is_some()
+            {
+                warnings.push(format!(
+                    "{}: ignored mcp.servers.{name}.limits: only your own config sets server caps",
+                    layer.source
+                ));
+            }
+        }
+    }
+    layer
+}
+
 /// Reads every layer for a user in order. A project directory's `.imperium` files are not
 /// layers: they are reported in `warnings` and applied only through [`crate::EnvironmentConfig`].
 /// An app settings file that is not valid TOML is skipped with a warning.
@@ -576,6 +598,7 @@ pub fn load(
     let layers = read_layers(paths, project, env, &mut warnings)?;
     let layers = drop_invalid_app_entries(layers, &mut warnings);
     let mut config = Config::from_layers(layers);
+    warnings.append(&mut config.warnings);
     warnings.extend(config.secret_reference_warnings());
     warnings.extend(config.worktree_warnings());
     warnings.extend(config.superseded_worktree_warnings());

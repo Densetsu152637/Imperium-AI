@@ -70,7 +70,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 87] = [
+const METHODS: &[&str] = &[
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -82,6 +82,7 @@ const METHODS: [&str; 87] = [
     "models.set_config",
     "api.set",
     "api.token",
+    "mcp.list",
     "mcp.save",
     "mcp.install",
     "mcp.set_enabled",
@@ -515,6 +516,7 @@ mod tests {
             "mcp.save",
             "mcp.install",
             "mcp.test",
+            "mcp.list",
             "mcp.login",
             "agent_files.save",
             "agent_files.delete",

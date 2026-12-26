@@ -111,6 +111,7 @@ async fn agents_call_mcp_tools_with_approval_rules() {
         local: None,
         tools: vec![Arc::new(McpTools::new(vec![
             ServerSpec {
+                caps: Default::default(),
                 read_only: Vec::new(),
                 name: "words".into(),
                 launch: Launch::Http {
@@ -122,6 +123,7 @@ async fn agents_call_mcp_tools_with_approval_rules() {
                 sampling: false,
             },
             ServerSpec {
+                caps: Default::default(),
                 read_only: Vec::new(),
                 name: "missing".into(),
                 launch: Launch::Stdio {

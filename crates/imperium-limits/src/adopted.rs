@@ -204,6 +204,13 @@ impl Adopted {
         self.inner.os.shared.limited()
     }
 
+    /// Whether the job's accounting confirms that every process in it has exited.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn tree_exited(&self) -> bool {
+        matches!(self.inner.os.job().accounting(), Ok((_, 0)))
+    }
+
     /// Whether the unit has caps: `false` for a gated terminal (S2), which the session
     /// aggregate and the watchdog never count, `true` once [`Adopted::set_caps`] ran.
     #[must_use]
