@@ -91,13 +91,17 @@ impl DaemonState {
     /// `harnesses.check`: whatever `ratio.enabled` says, a package can be checked; with
     /// `test`, its `test` blocks run against Ratio's testing host. With `session`, the package
     /// is looked up where that session's harness is.
+    ///
+    /// # Errors
+    ///
+    /// An explicitly supplied session must be open.
     pub(crate) fn harnesses_check(
         &self,
         spec: &str,
         test: bool,
         session: Option<&str>,
-    ) -> HarnessesCheckResult {
-        let sources = self.check_sources(session);
+    ) -> Result<HarnessesCheckResult, String> {
+        let sources = self.check_sources(session)?;
         let mut result = self.harnesses_check_only(spec, &sources);
         // A package that compiles but cannot be selected (its entry cannot run) still has
         // tests: they run against the package `spec` names.
@@ -128,26 +132,29 @@ impl DaemonState {
                 Err(error) => result.tests_error = Some(error),
             }
         }
-        result
+        Ok(result)
     }
 
     /// The plugins' and the project's packages a check may reach: the user's own, or those of
     /// `session` while it is open.
-    fn check_sources(&self, session: Option<&str>) -> crate::harnesses::Sources {
-        let Some(session) = session.and_then(|id| self.session(id)) else {
-            return self.harness_sources(None, &self.settings(), None);
+    fn check_sources(&self, session: Option<&str>) -> Result<crate::harnesses::Sources, String> {
+        let Some(id) = session else {
+            return Ok(self.harness_sources(None, &self.settings(), None));
         };
+        let session = self
+            .session(id)
+            .ok_or_else(|| format!("no open session {id:?}"))?;
         let environment_id = self
             .placements
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(session.id())
             .and_then(|p| p.environment_id.clone());
-        self.harness_sources(
+        Ok(self.harness_sources(
             Some(Path::new(session.project_dir())),
             &self.session_settings(session.id()),
             environment_id.as_deref(),
-        )
+        ))
     }
 
     fn harnesses_check_only(
