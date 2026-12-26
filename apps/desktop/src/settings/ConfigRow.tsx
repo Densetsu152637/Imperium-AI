@@ -17,7 +17,7 @@ const SOURCE_LABEL: Record<ConfigEntry["source"], string> = {
 };
 
 /** One daemon setting; text fields save when they lose focus, on Enter, or when Esc closes Settings. */
-export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disabled: boolean; onSet: (key: string, value: unknown) => void }) {
+export function ConfigRow({ entry, disabled, onSet, server = false }: { entry: ConfigEntry; disabled: boolean; server?: boolean; onSet: (key: string, value: unknown) => void }) {
   const text = (value: unknown) =>
     Array.isArray(value) ? value.join("\n") : value === null || value === undefined ? "" : String(value);
   const [draft, setDraft] = useState(text(entry.value));
@@ -72,7 +72,7 @@ export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disa
     control = (
       <Select
         value={text(entry.value)}
-        options={enumOptions(entry)}
+        options={enumOptions(entry).filter((option) => !server || entry.key !== "isolation.tier" || option.value !== "container")}
         onChange={(next) => onSet(entry.key, next)}
         disabled={disabled}
         placeholder={entry.default === null || entry.default === undefined ? "Not set" : `Default: ${optionLabel(entry.key, text(entry.default))}`}

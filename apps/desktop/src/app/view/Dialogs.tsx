@@ -71,7 +71,7 @@ export function SessionDialogs({ app }: DialogsProps) {
       {!touring && !isDetached && client && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       <MoveDialog app={app} />
-      {deleting && sessions[deleting] && (
+      {state.client && state.client.daemon?.server !== true && deleting && sessions[deleting] && (
         <DeleteSessionDialog
           key={deleting}
           title={sessionTitle(sessions[deleting])}
