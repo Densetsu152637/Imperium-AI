@@ -1,0 +1,11 @@
+# Scripted review replay
+
+From the repository root, run `cargo test --locked -p imperium-engine --test stop_review`. The target uses embedded inputs and a scripted Ratio host, so the tests use canned replies and require no network, live model or external tool. With dependencies already cached, add `--offline` to Cargo. Append `replay_vectors` to run just the JSON replay and get a nonzero exit on any mismatch.
+
+[baseline.json](baseline.json) pins the App revision, Ratio revision and source digests. The two Ratio tests call the shipped Consul and Emperor gate with canned replies. They exercise the current wording collision and the final cap over twelve standing findings plus a new third high-confidence blocker. After the twelve displayed findings are fixed, the shipped gate can converge because the last blocker never reached its delta review.
+
+[inputs.json](inputs.json) and [outcomes.json](outcomes.json) are versioned records. The output envelope binds the exact UTF-8 input and baseline bytes by SHA-256. Join outcome rows by task, case, subject, revision, event, variant and order. Within each case, join audit entries to the original observation IDs. Each observation identifies its source, claimed lineage, prediction and independent receipt. The host fixture records authenticated lineage separately. Receipts bind the subject, revision, artifact bytes and specific deduction, with measurements independent of reviewers' predictions.
+
+Agreement gives the counts for pass and fail predictions. The ordinary and debate rows count authenticated reports by source, so they expose the provisional tally's duplication. The lineage rows count shared origins once. The verified finding and the verdict stay the same under both orders and all three variants. Admission of synthetic advice occurs after attempts, required retries and delta. Queue units and advice loss are fixture values. The full reference ledger drives verdicts before display, and keeps historical witness dispositions when evidence is lost or withdrawn.
+
+These tests exercise an offline reference for the proposed witness and schedule behavior. The production callers and profile defaults are outside its scope. The Cargo command is pending hosted validation.

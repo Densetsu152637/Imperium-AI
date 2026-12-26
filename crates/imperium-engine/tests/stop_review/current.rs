@@ -74,6 +74,7 @@ fn pinned_current_review_runs_the_shipped_harnesses() {
     let standard = ratio::StdRegistry::embedded();
     let loaded = Loader::new(&registry, &standard).load(&name);
     let options = TestOptions {
+        filter: Some("the shipped review".into()),
         strict_script: true,
         files: TestFiles::Embedded {
             fixtures: vec![("baseline".into(), BASELINE.into())],
