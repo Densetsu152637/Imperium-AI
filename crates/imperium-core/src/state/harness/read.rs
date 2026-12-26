@@ -9,7 +9,7 @@ use imperium_protocol::methods::{
     HarnessesCheckResult, HarnessesListResult, HarnessesReplayResult, HarnessesSourceResult,
 };
 
-use super::{info, package_info, DaemonState};
+use super::{DaemonState, info, package_info};
 use crate::harnesses::Choice;
 use crate::ratio_tapes::Tapes;
 
