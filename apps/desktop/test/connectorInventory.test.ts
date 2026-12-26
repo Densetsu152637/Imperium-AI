@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { McpListResult } from "@imperium/protocol";
+import type { McpListResult, McpStatus } from "@imperium/protocol";
 
-import { inventoryRequests, readInventory, type InventoryPeer } from "../src/connectors/inventory.ts";
+import { inventoryRequests, readInventory, testConnector, type InventoryPeer } from "../src/connectors/inventory.ts";
 
 const inventory = (user_file: string): McpListResult => ({
   user_file, servers: [], agents: [], plugins: [], skills: [], problems: [],
@@ -64,4 +64,60 @@ test("retired requests and stale failures cannot overwrite newer connector inven
   await second;
   assert.deepEqual(shown, ["new daemon", "newer listing"]);
   assert.deepEqual(failures, []);
+});
+
+const connected: McpStatus = {
+  state: "connected", tools: ["fixture"], error: null, checked_at: null, missing_secrets: [], sign_in: null,
+};
+const cappedInventory: McpListResult = {
+  ...inventory("local"),
+  servers: [{
+    name: "capped",
+    config: {
+      command: "fixture-server", args: [], env: {}, secret_env: {}, url: null, headers: {},
+      bearer_secret: null, allow: [], enabled: true, timeout_s: null, catalog: null, limits: { memory_mb: 128 },
+    },
+    status: { ...connected, state: "error", error: "failed: memory limit", tools: [] },
+  }],
+};
+
+test("a successful manual MCP test leaves the Installed runtime cap failure in view", async () => {
+  const requests = inventoryRequests();
+  const reports: McpStatus[] = [];
+  const calls: string[] = [];
+  const selected: InventoryPeer = {
+    async call<Result>(method: string, params?: unknown): Promise<Result> {
+      calls.push(method);
+      if (method === "mcp.list") return cappedInventory as unknown as Result;
+      assert.equal(method, "mcp.test");
+      assert.deepEqual(params, { name: "capped" });
+      return connected as unknown as Result;
+    },
+  };
+  let shown = cappedInventory;
+  await testConnector(selected, "capped", requests.activeSelection(), (status) => reports.push(status),
+    () => requests.refresh(
+      () => readInventory(selected, null),
+      (next) => { shown = next; },
+      (failure) => assert.fail(String(failure)),
+    ),
+  );
+  assert.deepEqual(calls, ["mcp.test", "mcp.list"]);
+  assert.deepEqual(reports, [connected]);
+  assert.equal(shown.servers[0].status.state, "error");
+  assert.equal(shown.servers[0].status.error, "failed: memory limit");
+});
+
+test("a completed manual MCP test cannot publish or refresh after changing daemon", async () => {
+  const requests = inventoryRequests();
+  const testResponse = Promise.withResolvers<McpStatus>();
+  const oldPeer: InventoryPeer = {
+    call<Result>(): Promise<Result> {
+      return testResponse.promise as unknown as Promise<Result>;
+    },
+  };
+  const action = testConnector(oldPeer, "capped", requests.activeSelection(), () => assert.fail(), async () => assert.fail());
+  requests.retire();
+  testResponse.resolve(connected);
+  await action;
 });

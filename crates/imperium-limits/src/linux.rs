@@ -540,16 +540,43 @@ fn in_cgroup(pid: i32, unit: &Path) -> bool {
         .is_some_and(|rel| !rel.is_empty() && Path::new(CGROUP_MOUNT).join(rel) == unit)
 }
 
-/// Every process on the machine, by id.
+/// Every readable process on the machine, by id.
 fn proc_table() -> HashMap<i32, Stat> {
+    proc_census().0
+}
+
+/// The same census with an explicit indication of whether any live entry was unreadable.
+fn proc_census() -> (HashMap<i32, Stat>, bool) {
+    let mut table = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return HashMap::new();
+        return (table, false);
     };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|pid| Some((pid, proc_stat(pid)?)))
-        .collect()
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        if let Some(stat) = proc_stat(pid) {
+            table.insert(pid, stat);
+        } else if !pid_absent(pid) {
+            complete = false;
+        }
+    }
+    (table, complete)
+}
+
+/// A failed stat can also mean unreadable metadata. Only ESRCH proves absence.
+fn pid_absent(pid: i32) -> bool {
+    rustix::process::Pid::from_raw(pid)
+        .is_some_and(|pid| rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
 }
 
 /// The memory of `pid`: PSS from `smaps_rollup`, else RSS from `statm`. `None` when neither can

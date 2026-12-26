@@ -8,7 +8,7 @@ import { AddForm } from "./AddForm";
 import { BrowseView } from "./BrowseView";
 import { CustomForm } from "./CustomForm";
 import { InstalledView } from "./InstalledView";
-import type { useConnectorActions, useConnectorInventory } from "./useConnectorInventory";
+import type { useConnectorActions, useConnectorInventory, useConnectorTest } from "./useConnectorInventory";
 
 export type Tab = "installed" | "browse" | "agents";
 
@@ -20,7 +20,8 @@ export type View =
 export function ConnectorContent({
   client, environment, tab, view, query, category, setCategory, setView, setTab, saved,
   inventory: { installed, catalog },
-  actions: { testing, test, signIn, signOut, signInAddress, setSignInAddress, setEnabled, remove, setPluginEnabled },
+  actions: { signIn, signOut, signInAddress, setSignInAddress, setEnabled, remove, setPluginEnabled },
+  manualTest: { test, testing },
   onManagePlugins,
 }: {
   client: DaemonClient | null;
@@ -35,6 +36,7 @@ export function ConnectorContent({
   saved: (server: McpServerInfo) => void;
   inventory: ReturnType<typeof useConnectorInventory>;
   actions: ReturnType<typeof useConnectorActions>;
+  manualTest: Pick<ReturnType<typeof useConnectorTest>, "test" | "testing">;
   onManagePlugins?: () => void;
 }) {
   const entries = catalog?.entries ?? [];

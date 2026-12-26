@@ -13,7 +13,7 @@ import { Dialog } from "../components/Dialog";
 import { IconButton } from "../components/IconButton";
 import { Tabs, tabPanelProps } from "../components/Tabs";
 import { ConnectorContent, type Tab, type View } from "./ConnectorContent";
-import { useConnectorActions, useConnectorInventory } from "./useConnectorInventory";
+import { useConnectorActions, useConnectorInventory, useConnectorTest } from "./useConnectorInventory";
 
 export function ConnectorsWindow({
   client,
@@ -37,7 +37,8 @@ export function ConnectorsWindow({
   const inventory = useConnectorInventory(client);
   const actions = useConnectorActions(client, inventory);
   const { installed, error, setError } = inventory;
-  const { replaceServer, restartNeeded, test } = actions;
+  const { replaceServer, restartNeeded } = actions;
+  const manualTest = useConnectorTest(client, inventory);
   const idBase = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -59,7 +60,7 @@ export function ConnectorsWindow({
     replaceServer(server);
     setView({ kind: "list" });
     setTab("installed");
-    if (server.config.enabled) void test(server.name);
+    if (server.config.enabled) void manualTest.test(server.name);
   };
 
   const installedCount = installed ? installed.servers.length + installed.plugins.length : null;
@@ -81,6 +82,7 @@ export function ConnectorsWindow({
               {error}
             </Notice>
           )}
+          <ConnectionTestNotice {...manualTest} />
           <ConnectorToolbar
             tab={tab}
             query={query}
@@ -109,6 +111,7 @@ export function ConnectorsWindow({
           saved={saved}
           inventory={inventory}
           actions={actions}
+          manualTest={manualTest}
           onManagePlugins={onManagePlugins}
         />
       </div>
@@ -149,5 +152,19 @@ function ConnectorToolbar({ tab, query, idBase, installedCount, onTab, onQuery }
         />
       </label>
     </div>
+  );
+}
+
+
+function ConnectionTestNotice({ result, dismiss }: Pick<ReturnType<typeof useConnectorTest>, "result" | "dismiss">) {
+  if (!result) return null;
+  const { name, status } = result;
+  let label = "did not connect.";
+  if (status.state === "connected") label = "succeeded.";
+  if (status.sign_in === "needs_sign_in") label = "requires sign-in.";
+  return (
+    <Notice tone={status.state === "error" ? "danger" : "info"} action={<IconButton icon={X} label="Dismiss connection test" size="sm" onClick={dismiss} />}>
+      Connection test for {name} {label} {status.error}
+    </Notice>
   );
 }

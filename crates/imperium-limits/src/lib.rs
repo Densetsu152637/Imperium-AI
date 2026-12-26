@@ -35,6 +35,8 @@ pub mod launcher;
 mod linux;
 #[cfg(target_os = "linux")]
 mod notify;
+#[cfg(any(unix, test))]
+mod process_identity;
 mod registry;
 mod supervision;
 #[cfg(target_os = "linux")]

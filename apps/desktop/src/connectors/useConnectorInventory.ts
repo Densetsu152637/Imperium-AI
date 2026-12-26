@@ -4,7 +4,7 @@ import type { DaemonClient } from "@imperium/client";
 import { readConnectorInventory, userCaller } from "../daemon/userCall";
 import { openExternal } from "../shared/openExternal";
 import { message } from "./common";
-import { inventoryRequests } from "./inventory";
+import { inventoryRequests, testConnector } from "./inventory";
 
 export function useConnectorInventory(client: DaemonClient | null) {
   const [inventory, setInventory] = useState<{ client: DaemonClient; value: McpListResult } | null>(null);
@@ -50,7 +50,7 @@ export function useConnectorInventory(client: DaemonClient | null) {
     return () => window.clearInterval(timer);
   }, [signingIn, refresh]);
 
-  return { installed, setInstalled, catalog, error, setError, refresh };
+  return { installed, setInstalled, catalog, error, setError, refresh, activeSelection: requests.activeSelection };
 }
 
 type Inventory = ReturnType<typeof useConnectorInventory>;
@@ -58,7 +58,6 @@ export function useConnectorActions(
   client: DaemonClient | null,
   { installed, refresh, setError, setInstalled }: Inventory,
 ) {
-  const [testing, setTesting] = useState<Set<string>>(new Set());
   const [restartNeeded, setRestartNeeded] = useState(false);
   // The address of a sign-in under way, kept on screen so it can be reopened or copied.
   const [signInAddress, setSignInAddress] = useState<{ name: string; url: string } | null>(null);
@@ -70,26 +69,6 @@ export function useConnectorActions(
         servers: [...current.servers.filter((s) => s.name !== server.name), server].sort((a, b) => a.name.localeCompare(b.name)),
       },
     );
-
-  const test = async (name: string) => {
-    if (!client) return;
-    setTesting((all) => new Set(all).add(name));
-    try {
-      const status = await userCaller.call<McpStatus>("mcp.test", { name });
-      setInstalled(
-        (current) =>
-          current && { ...current, servers: current.servers.map((s) => (s.name === name ? { ...s, status } : s)) },
-      );
-    } catch (failure) {
-      setError(message(failure));
-    } finally {
-      setTesting((all) => {
-        const next = new Set(all);
-        next.delete(name);
-        return next;
-      });
-    }
-  };
 
   /** Starts an OAuth sign-in and opens the address in the user's own browser. */
   const signIn = async (name: string) => {
@@ -153,7 +132,46 @@ export function useConnectorActions(
   };
 
   return {
-    replaceServer, test, testing, signIn, signOut, signInAddress,
+    replaceServer, signIn, signOut, signInAddress,
     setSignInAddress, setEnabled, remove, setPluginEnabled, restartNeeded,
   };
+}
+
+
+type TestResult = { name: string; status: McpStatus };
+
+/** A manual result is displayed on its own. The row remains a view of the current listing. */
+export function useConnectorTest(
+  client: DaemonClient | null,
+  { setError, refresh, activeSelection }: Inventory,
+) {
+  const [pending, setPending] = useState<{ client: DaemonClient; current: () => boolean; names: Set<string> } | null>(null);
+  const [output, setOutput] = useState<{ client: DaemonClient; current: () => boolean; result: TestResult } | null>(null);
+  const testing = pending?.client === client && pending.current() ? pending.names : new Set<string>();
+  const result = output?.client === client && output.current() ? output.result : null;
+
+  const test = async (name: string) => {
+    if (!client) return;
+    const current = activeSelection();
+    setOutput(null);
+    setPending((previous) => ({
+      client,
+      current,
+      names: new Set(previous?.client === client && previous.current() ? previous.names : []).add(name),
+    }));
+    try {
+      await testConnector(userCaller, name, current, (status) => setOutput({ client, current, result: { name, status } }), refresh);
+    } catch (failure) {
+      if (current()) setError(message(failure));
+    } finally {
+      if (current()) setPending((previous) => {
+        if (previous?.client !== client) return previous;
+        const names = new Set(previous.names);
+        names.delete(name);
+        return { client, current, names };
+      });
+    }
+  };
+
+  return { test, testing, result, dismiss: () => setOutput(null) };
 }

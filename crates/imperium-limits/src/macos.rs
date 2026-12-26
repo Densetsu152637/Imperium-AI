@@ -29,7 +29,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{Caps, Class, Config, Limit, LimitError, Mechanism, Shared, UnitSpec, Usage};
+use crate::{
+    Caps, Class, Config, Limit, LimitError, Mechanism, Shared, UnitSpec, Usage,
+    process_identity::{Observation, retain_known},
+};
 
 /// How often a unit's tree is polled.
 const POLL: Duration = Duration::from_millis(100);
@@ -241,12 +244,15 @@ impl Monitor {
     /// a reused id could not be told from it.
     fn members(&mut self) -> Vec<(i32, Option<u64>)> {
         let mut seeds = self.original_group();
-        seeds.extend(
-            self.known
-                .iter()
-                .filter(|&(&pid, &start)| started(pid) == Some(start))
-                .map(|(&pid, _)| pid),
-        );
+        seeds.extend(retain_known(&mut self.known, |pid| {
+            if gone(pid) {
+                Observation::Exited
+            } else if let Some(start) = started(pid) {
+                Observation::Running(start)
+            } else {
+                Observation::Unreadable
+            }
+        }));
         let mut set: BTreeSet<i32> = seeds.iter().copied().collect();
         let mut queue = seeds;
         while let Some(parent) = queue.pop() {
@@ -262,11 +268,17 @@ impl Monitor {
         let members: Vec<(i32, Option<u64>)> = set
             .into_iter()
             .filter_map(|pid| member(pid, started, gone))
+            .filter(|(pid, start)| {
+                self.known
+                    .get(pid)
+                    .is_none_or(|known| start.is_none_or(|start| start == *known))
+            })
             .collect();
-        self.known = members
-            .iter()
-            .filter_map(|&(pid, start)| Some((pid, start?)))
-            .collect();
+        self.known.extend(
+            members
+                .iter()
+                .filter_map(|&(pid, start)| Some((pid, start?))),
+        );
         members
     }
 
@@ -276,15 +288,15 @@ impl Monitor {
 
     fn original_group(&self) -> Vec<i32> {
         let group = group_pids(self.os.pgid);
-        if self.replaced_leader() {
-            Vec::new()
-        } else {
-            group
-        }
+        let matches = started(self.os.pgid).map_or_else(
+            || pid_absent(self.os.pgid),
+            |start| Some(start) == self.leader_start,
+        );
+        if matches { group } else { Vec::new() }
     }
 
     pub(crate) fn confirmed_empty(&mut self) -> bool {
-        if !self.members().is_empty() {
+        if !self.members().is_empty() || !self.known.is_empty() {
             return false;
         }
         if self.replaced_leader() {
@@ -356,7 +368,7 @@ impl Monitor {
             .shared
             .processes
             .store(count, std::sync::atomic::Ordering::Relaxed);
-        !members.is_empty()
+        !members.is_empty() || !self.known.is_empty()
     }
 
     /// After the leader is reaped: kills every member whose start time still matches. Darwin has
@@ -366,7 +378,7 @@ impl Monitor {
     pub(crate) async fn kill_remaining(&mut self) {
         for _ in 0..50 {
             let members = self.members();
-            if members.is_empty() {
+            if members.is_empty() && self.known.is_empty() {
                 break;
             }
             for (pid, start) in members {
@@ -391,9 +403,12 @@ fn signal_checked(pid: i32, start: u64, signal: Signal) {
 /// user answers "not permitted", so it is not gone). A zombie has exited and holds no memory, so
 /// it counts as gone.
 fn gone(pid: i32) -> bool {
+    pid_absent(pid) || bsd_info(pid).is_some_and(|info| info.pbi_status == ZOMBIE)
+}
+
+fn pid_absent(pid: i32) -> bool {
     Pid::from_raw(pid)
         .is_none_or(|pid| rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
-        || bsd_info(pid).is_some_and(|info| info.pbi_status == ZOMBIE)
 }
 
 /// The memory the members use together, or `None` when a memory cap is set and one member that is
@@ -458,8 +473,7 @@ fn member(
     started: impl Fn(i32) -> Option<u64>,
     gone: impl Fn(i32) -> bool,
 ) -> Option<(i32, Option<u64>)> {
-    let start = started(pid);
-    (start.is_some() || !gone(pid)).then_some((pid, start))
+    (!gone(pid)).then(|| (pid, started(pid)))
 }
 
 /// Lists process ids with one of libproc's listing calls into a zeroed buffer. The calls return a

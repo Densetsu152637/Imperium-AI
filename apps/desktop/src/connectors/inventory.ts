@@ -1,4 +1,4 @@
-import type { McpListResult } from "@imperium/protocol";
+import type { McpListResult, McpStatus } from "@imperium/protocol";
 
 /** A caller bound to the selected daemon, as opposed to the native bridge's local endpoint. */
 export type InventoryPeer = {
@@ -24,8 +24,16 @@ export async function readInventory(
 /** Only the latest refresh on the current view may publish a result or error. */
 export function inventoryRequests() {
   let generation = 0;
+  let selection = 0;
   return {
-    retire() { generation++; },
+    retire() {
+      generation++;
+      selection++;
+    },
+    activeSelection() {
+      const active = selection;
+      return () => active === selection;
+    },
     async refresh(
       read: () => Promise<McpListResult>,
       show: (inventory: McpListResult) => void,
@@ -40,4 +48,18 @@ export function inventoryRequests() {
       }
     },
   };
+}
+
+/** A manual test starts a separate connection. Only the selected listing updates Installed. */
+export async function testConnector(
+  client: InventoryPeer,
+  name: string,
+  current: () => boolean,
+  report: (status: McpStatus) => void,
+  refresh: () => Promise<void>,
+): Promise<void> {
+  const result = await client.call<McpStatus>("mcp.test", { name });
+  if (!current()) return;
+  report(result);
+  await refresh();
 }

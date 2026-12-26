@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use tokio::io::unix::AsyncFd;
 
 use super::*;
+use crate::process_identity::{Observation, retain_known};
 
 pub(crate) struct Monitor {
     pub(super) os: Arc<UnitOs>,
@@ -40,7 +41,7 @@ impl Monitor {
             }
             Kind::Fallback { pgid } => {
                 let pgid = *pgid;
-                let tree = self.members(pgid);
+                let (tree, _) = self.members(pgid);
                 let mut memory = 0_u64;
                 for member in &tree {
                     match member.memory {
@@ -89,24 +90,33 @@ impl Monitor {
         (refused > 0).then(|| (Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)))
     }
 
-    /// The fallback unit's processes: its group, every process seen in it before that still
-    /// runs, and all their descendants (by parent id).
-    fn members(&mut self, pgid: i32) -> Vec<Member> {
-        let table = proc_table();
-        // A new leader with this numeric id owns a new group. Previously sampled members
-        // still belong to this unit only if their birth identities match.
-        let group_matches = table
-            .get(&pgid)
-            .is_none_or(|leader| Some(leader.start) == self.leader_start);
-        let mut set: HashSet<i32> = table
-            .iter()
-            .filter(|(_, stat)| group_matches && stat.pgrp == pgid)
-            .map(|(&pid, _)| pid)
-            .collect();
-        for (pid, start) in &self.known {
-            if table.get(pid).is_some_and(|stat| stat.start == *start) {
-                set.insert(*pid);
-            }
+    /// Readable members and whether the census can prove that none are left. A successfully
+    /// identified process stays tracked when a later poll cannot read it.
+    fn members(&mut self, pgid: i32) -> (Vec<Member>, bool) {
+        let (table, complete) = proc_census();
+        let verified = retain_known(&mut self.known, |pid| match table.get(&pid) {
+            Some(stat) if stat.exited => Observation::Exited,
+            Some(stat) => Observation::Running(stat.start),
+            None if pid_absent(pid) => Observation::Exited,
+            None => Observation::Unreadable,
+        });
+        // An unreadable leader cannot establish that a numeric group still belongs to us.
+        let leader = table.get(&pgid);
+        let leader_absent = leader.is_none() && pid_absent(pgid);
+        let group_matches =
+            leader_absent || leader.is_some_and(|stat| Some(stat.start) == self.leader_start);
+        let group_observed = if leader.is_some() {
+            self.leader_start.is_some()
+        } else {
+            leader_absent
+        };
+        let mut set: HashSet<i32> = verified.into_iter().collect();
+        if group_matches {
+            set.extend(
+                table
+                    .iter()
+                    .filter_map(|(&pid, stat)| (stat.pgrp == pgid).then_some(pid)),
+            );
         }
         loop {
             let before = set.len();
@@ -119,11 +129,8 @@ impl Monitor {
                 break;
             }
         }
-        self.known = set
-            .iter()
-            .filter_map(|pid| Some((*pid, table.get(pid)?.start)))
-            .collect();
-        set.into_iter()
+        let members = set
+            .into_iter()
             .filter_map(|pid| {
                 let stat = table.get(&pid)?;
                 if stat.exited {
@@ -136,7 +143,11 @@ impl Monitor {
                     memory: memory_of(pid),
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        self.known
+            .extend(members.iter().map(|member| (member.pid, member.start)));
+        let can_confirm_empty = complete && group_observed && self.known.is_empty();
+        (members, can_confirm_empty)
     }
 
     pub(crate) async fn changed(&mut self) {
@@ -170,7 +181,7 @@ impl Monitor {
                     let _ = rustix::process::kill_process_group(group, Signal::KILL);
                 }
                 // And the members that left the group.
-                for member in self.members(pgid) {
+                for member in self.members(pgid).0 {
                     kill_checked(member.pid, member.start);
                 }
             }
@@ -193,7 +204,8 @@ impl Monitor {
             Kind::Cgroup(cgroup) => !cgroup.procs().is_empty(),
             Kind::Fallback { pgid } => {
                 let pgid = *pgid;
-                !self.members(pgid).is_empty()
+                let _ = self.members(pgid);
+                !self.known.is_empty()
             }
         }
     }
@@ -208,9 +220,7 @@ impl Monitor {
                     .and_then(|events| field(&events, "populated"))
                     == Some(0)
             }
-            Kind::Fallback { pgid } => {
-                std::fs::read_dir("/proc").is_ok() && self.members(*pgid).is_empty()
-            }
+            Kind::Fallback { pgid } => self.members(*pgid).1,
         }
     }
 
@@ -231,8 +241,8 @@ impl Monitor {
                 // signalled through a pidfd whose start time still matches.
                 let pgid = *pgid;
                 for _ in 0..50 {
-                    let members = self.members(pgid);
-                    if members.is_empty() {
+                    let (members, _) = self.members(pgid);
+                    if self.known.is_empty() {
                         break;
                     }
                     for member in members {

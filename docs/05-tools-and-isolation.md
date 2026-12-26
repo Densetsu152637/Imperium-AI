@@ -3252,13 +3252,11 @@ process cap and an optional CPU cap, enforced by the OS where the OS can (a Job 
 a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS, and Linux with
 no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
 
-**Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
-standalone launcher, **commands**, and **MCP servers, hooks, the browser (Linux and macOS) and
-the daemon's git and `gh` helpers**, and **local model servers** (below). Not yet applied: the
-terminal caps (stage 7), the `browser` caps on **Windows** (the browser
-there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` call of the
-terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
-reported, not applied.
+Resource caps apply to **commands, MCP servers, hooks, browsers, the daemon's git and `gh`
+helpers, and local model servers**. On Windows, enabled browser caps use a resource job attached
+before browser code runs. With caps off, the browser still uses a kill-on-close job. On Linux
+and macOS the browser tracks its process tree through the platform's unit. Terminal caps (stage 7)
+and CAS sidecar caps (node 62/5) are resolved and reported pending their runtime integration.
 
 - **Terminals (the crate side).** `imperium-pty` can adopt a terminal's shell into a `terminal`
   unit right after it starts (`Spec::limits`, through `Limits::adopt`): the unit has **no caps**
