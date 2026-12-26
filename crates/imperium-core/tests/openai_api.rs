@@ -456,6 +456,7 @@ async fn server_token_shutdown_retains_a_pause_until_the_stopped_service_operato
     let shutdown = running.call("system.shutdown", json!({})).await;
     assert!(shutdown["pid"].is_number(), "{shutdown}");
     running.state.shutdown_requested().await;
+    running.state.finish_local_recovery().await;
     drop(running);
 
     // The production Compose service automatically comes up on the same data volume.

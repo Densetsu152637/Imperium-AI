@@ -1,0 +1,149 @@
+use super::*;
+
+fn journal(data: &Path, text: &str) -> PathBuf {
+    let dir = prepare_gpu_recovery_dir(data).unwrap();
+    let temp = tempfile::NamedTempFile::new_in(&dir).unwrap();
+    fs::write(temp.path(), text).unwrap();
+    let path = dir.join(SnapshotName::Paused.filename());
+    temp.persist(&path).unwrap();
+    path
+}
+
+#[test]
+fn only_a_missing_journal_in_a_verified_directory_counts_as_empty() {
+    let data = tempfile::tempdir().unwrap();
+    assert!(
+        RecoveryStore::open(data.path())
+            .unwrap()
+            .records()
+            .is_empty()
+    );
+    for body in [
+        "",
+        "{",
+        r#"{"version":2,"paused":[]}"#,
+        r#"{"version":1,"paused":[{"model_id":"","reason":"device_lost"}]}"#,
+        r#"{"version":1,"paused":[{"model_id":"m","reason":"wrong"}]}"#,
+        r#"{"version":1,"paused":[{"model_id":"m","reason":"device_lost"},{"model_id":"m","reason":"crash_burst"}]}"#,
+    ] {
+        journal(data.path(), body);
+        assert!(RecoveryStore::open(data.path()).is_err(), "{body}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_and_a_non_file_are_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let valid = journal(data.path(), r#"{"version":1,"paused":[]}"#);
+    let alternate = data.path().join("ordinary.json");
+    fs::rename(&valid, &alternate).unwrap();
+    std::os::unix::fs::symlink(&alternate, &valid).unwrap();
+    assert!(RecoveryStore::open(data.path()).is_err());
+
+    fs::remove_file(&valid).unwrap();
+    fs::create_dir(&valid).unwrap();
+    assert!(RecoveryStore::open(data.path()).is_err());
+}
+
+#[test]
+fn an_ambiguous_clear_stays_paused_and_does_not_block_another_write() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
+    let mut failed = false;
+    store.after_install = Some(Box::new(move |name, records| {
+        if !failed && name == SnapshotName::Paused && !records.contains_key("a") {
+            failed = true;
+            return Err(io::Error::other("synthetic post-replacement sync failure"));
+        }
+        Ok(())
+    }));
+    assert!(store.clear("a", || false).is_err());
+    assert!(
+        !store.paused.contains_key("a"),
+        "the replacement is already visible"
+    );
+    let reopened = RecoveryStore::open(data.path()).unwrap();
+    assert_eq!(
+        reopened.records().get("a"),
+        Some(&RecoveryPause::DeviceLost)
+    );
+
+    store.pause("b".into(), RecoveryPause::CrashBurst).unwrap();
+    let reopened = RecoveryStore::open(data.path()).unwrap();
+    assert_eq!(
+        reopened.records().get("a"),
+        Some(&RecoveryPause::DeviceLost)
+    );
+    assert_eq!(
+        reopened.records().get("b"),
+        Some(&RecoveryPause::CrashBurst)
+    );
+
+    store.clear("a", || false).unwrap();
+    let reopened = RecoveryStore::open(data.path()).unwrap();
+    assert_eq!(
+        reopened.records(),
+        BTreeMap::from([("b".into(), RecoveryPause::CrashBurst)])
+    );
+}
+
+#[test]
+fn syncing_a_committed_clear_can_fail_without_reinterpreting_it_as_a_failed_clear() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
+    store.after_install = Some(Box::new(|name, records| {
+        if name == SnapshotName::Clearing && records.is_empty() {
+            return Err(io::Error::other("synthetic final sync failure"));
+        }
+        Ok(())
+    }));
+    store.clear("a", || false).unwrap();
+    assert!(
+        RecoveryStore::open(data.path())
+            .unwrap()
+            .records()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_cancelled_clear_leaves_its_intent_as_a_pause() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&cancelled);
+    store.after_install = Some(Box::new(move |name, records| {
+        if name == SnapshotName::Paused && records.is_empty() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }));
+    let error = store
+        .clear("a", || cancelled.load(Ordering::Relaxed))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(
+        RecoveryStore::open(data.path()).unwrap().records().get("a"),
+        Some(&RecoveryPause::DeviceLost)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_recovery_directory_readable_by_other_accounts_is_unavailable() {
+    let data = tempfile::tempdir().unwrap();
+    let recovery = prepare_gpu_recovery_dir(data.path()).unwrap();
+    // Only this empty fixture is changed. The Administrators preset grants Users read access.
+    imperium_ipc::restrict_folder_to_administrators(&recovery).unwrap();
+    let denied = RecoveryStore::open(data.path()).is_err();
+    imperium_ipc::restrict_folder_to_current_user(&recovery).unwrap();
+    assert!(denied);
+    assert!(RecoveryStore::open(data.path()).is_ok());
+}

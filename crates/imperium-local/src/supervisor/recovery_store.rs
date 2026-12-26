@@ -10,38 +10,47 @@ use serde::{Deserialize, Serialize};
 
 use super::recovery::RecoveryPause;
 
-/// Directory relative to the App data directory for durable GPU pauses.
-pub const GPU_RECOVERY_DIR: &str = "gpu-recovery";
-const FILE_NAME: &str = "paused.json";
+mod paths;
+#[cfg(test)]
+mod tests;
+
+pub use paths::{GPU_RECOVERY_DIR, prepare_gpu_recovery_dir};
+use paths::{validate_directory, validate_file};
+
 const VERSION: u32 = 1;
 const MAX_MODEL_ID_BYTES: usize = 2048;
-
-#[derive(Default)]
-pub(super) enum RecoveryStorage {
-    /// Isolated supervisors can run without a daemon data directory.
-    #[default]
-    Volatile,
-    Ready(RecoveryStore),
-    Unavailable,
-}
-
-impl RecoveryStorage {
-    pub(super) fn save(&mut self, model: &str, pause: Option<RecoveryPause>) -> io::Result<()> {
-        match self {
-            Self::Volatile => Ok(()),
-            Self::Ready(store) => store.save(model, pause),
-            Self::Unavailable => Err(io::Error::other("the GPU recovery store is unavailable")),
-        }
-    }
-
-    pub(super) fn unavailable(&self) -> bool {
-        matches!(self, Self::Unavailable)
-    }
-}
+type Records = BTreeMap<String, RecoveryPause>;
 
 pub(super) struct RecoveryStore {
     dir: PathBuf,
-    records: BTreeMap<String, RecoveryPause>,
+    paused: Records,
+    clearing: Records,
+    #[cfg(test)]
+    pub(super) after_install: Option<AfterInstall>,
+}
+
+#[cfg(test)]
+type AfterInstall = Box<dyn FnMut(SnapshotName, &Records) -> io::Result<()> + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SnapshotName {
+    Paused,
+    Clearing,
+}
+
+impl SnapshotName {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Paused => "paused.json",
+            Self::Clearing => "clearing.json",
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Commit {
+    Durable,
+    FinishClear,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,103 +70,164 @@ struct Record {
 impl RecoveryStore {
     pub(super) fn open(data: &Path) -> io::Result<Self> {
         let dir = prepare_gpu_recovery_dir(data)?;
-        let records = read_records(&dir)?;
-        Ok(Self { dir, records })
+        let paused = read_records(&dir, SnapshotName::Paused)?;
+        let clearing = read_records(&dir, SnapshotName::Clearing)?;
+        Ok(Self {
+            dir,
+            paused,
+            clearing,
+            #[cfg(test)]
+            after_install: None,
+        })
     }
 
-    pub(super) fn records(&self) -> &BTreeMap<String, RecoveryPause> {
-        &self.records
+    pub(super) fn records(&self) -> Records {
+        let mut records = self.clearing.clone();
+        records.extend(self.paused.clone());
+        records
     }
 
-    fn save(&mut self, model: &str, pause: Option<RecoveryPause>) -> io::Result<()> {
-        // An operator edits the journal only while the daemon is stopped. A changed, missing
-        // or corrupt file while running must never be overwritten from an older snapshot.
-        if read_records(&self.dir)? != self.records {
+    pub(super) fn pause(&mut self, model: String, reason: RecoveryPause) -> io::Result<()> {
+        self.verify_unchanged(&model)?;
+        let mut paused = self.paused.clone();
+        paused.insert(model, reason);
+        // Even matching contents can be awaiting a directory sync from a failed write.
+        self.write(SnapshotName::Paused, paused, Commit::Durable)
+    }
+
+    pub(super) fn clear(&mut self, model: &str, cancelled: impl Fn() -> bool) -> io::Result<()> {
+        self.verify_unchanged(model)?;
+        live_request(&cancelled)?;
+        let reason = self.paused.get(model).or_else(|| self.clearing.get(model));
+        let Some(reason) = reason.copied() else {
+            // The live pause never reached disk. A verified successful boot can still clear it.
+            return Ok(());
+        };
+        // Leave durable evidence of the pending clear before removing the primary pause. If the
+        // main replacement is visible but its sync fails, reopening still sees this model paused.
+        let mut clearing = self.clearing.clone();
+        clearing.insert(model.to_owned(), reason);
+        self.write(SnapshotName::Clearing, clearing, Commit::Durable)?;
+
+        let mut paused = self.paused.clone();
+        paused.remove(model);
+        self.write(SnapshotName::Paused, paused, Commit::Durable)?;
+        live_request(&cancelled)?;
+
+        let mut clearing = self.clearing.clone();
+        clearing.remove(model);
+        // The clear commits at this replacement. If the final directory sync fails, a power loss
+        // can restore the conservative marker, but an ordinary restart sees the committed clear.
+        self.write(SnapshotName::Clearing, clearing, Commit::FinishClear)
+    }
+
+    fn verify_unchanged(&self, model: &str) -> io::Result<()> {
+        if !valid_model_id(model) {
+            return Err(invalid("the model ID cannot be stored"));
+        }
+        validate_directory(&self.dir)?;
+        if read_records(&self.dir, SnapshotName::Paused)? != self.paused
+            || read_records(&self.dir, SnapshotName::Clearing)? != self.clearing
+        {
             return Err(invalid(
                 "the GPU recovery journal changed while the daemon was running",
             ));
         }
-        if self.records.get(model).copied() == pause {
-            return Ok(());
-        }
-        let mut next = self.records.clone();
-        if let Some(reason) = pause {
-            next.insert(model.to_owned(), reason);
-        } else {
-            next.remove(model);
-        }
-        if !valid_model_id(model) {
-            return Err(invalid("the model ID cannot be stored"));
-        }
-        let snapshot = Snapshot {
-            version: VERSION,
-            paused: next
-                .iter()
-                .map(|(model, reason)| Record {
-                    model_id: model.clone(),
-                    reason: *reason,
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&snapshot).map_err(io::Error::other)?;
-        if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
-            return Err(invalid(
-                "the GPU recovery journal has reached its size limit",
-            ));
-        }
-        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        let written = temp
-            .persist(self.dir.join(FILE_NAME))
-            .map_err(|error| error.error)?;
-        written.sync_all()?;
-        #[cfg(unix)]
-        fs::File::open(&self.dir)?.sync_all()?;
-        self.records = next;
         Ok(())
     }
-}
 
-/// Creates the private directory if absent and verifies it before the daemon registers its
-/// sandbox guard. A link, reparse point or directory accessible to other users is refused.
-pub fn prepare_gpu_recovery_dir(data: &Path) -> io::Result<PathBuf> {
-    let dir = data.join(GPU_RECOVERY_DIR);
-    let create = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let create = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut create = create;
-        create.mode(0o700);
-        create
-    };
-    match create.create(&dir) {
-        Ok(()) => {
-            #[cfg(unix)]
-            fs::File::open(data)?.sync_all()?;
+    fn write(&mut self, name: SnapshotName, records: Records, commit: Commit) -> io::Result<()> {
+        let file = replace_snapshot(&self.dir, name, &records);
+        let stored = match name {
+            SnapshotName::Paused => &mut self.paused,
+            SnapshotName::Clearing => &mut self.clearing,
+        };
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => {
+                // Only a verified candidate can reconcile an ambiguous replacement. In
+                // particular, the final intent removal either reads as committed or stays blocked.
+                if read_records(&self.dir, name).is_ok_and(|actual| actual == records) {
+                    *stored = records;
+                    if commit == Commit::FinishClear {
+                        tracing::warn!(kind = ?error.kind(), "GPU recovery clear confirmed by journal readback");
+                        return Ok(());
+                    }
+                }
+                return Err(error);
+            }
+        };
+        // An installed replacement is now readable. A later sync failure must not leave the
+        // in-memory copy behind and make unrelated pauses look like outside modifications.
+        *stored = records;
+        validate_file(&self.dir.join(name.filename()), &file.metadata()?)?;
+        #[cfg(test)]
+        let synced = self
+            .after_install
+            .as_mut()
+            .map_or(Ok(()), |hook| hook(name, stored))
+            .and_then(|()| sync_snapshot(&file, &self.dir));
+        #[cfg(not(test))]
+        let synced = sync_snapshot(&file, &self.dir);
+        if commit == Commit::FinishClear {
+            if let Err(error) = synced {
+                tracing::warn!(kind = ?error.kind(), "GPU recovery clear committed but its last sync failed");
+            }
+            return Ok(());
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+        synced
     }
-    validate_directory(&dir)?;
-    Ok(dir)
 }
 
-fn read_records(dir: &Path) -> io::Result<BTreeMap<String, RecoveryPause>> {
-    validate_directory(dir)?;
-    let file = dir.join(FILE_NAME);
+fn sync_snapshot(
+    file: &fs::File,
+    #[cfg_attr(not(unix), allow(unused_variables))] dir: &Path,
+) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn replace_snapshot(dir: &Path, name: SnapshotName, records: &Records) -> io::Result<fs::File> {
+    let snapshot = Snapshot {
+        version: VERSION,
+        paused: records
+            .iter()
+            .map(|(model, reason)| Record {
+                model_id: model.clone(),
+                reason: *reason,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&snapshot).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(invalid(
+            "the GPU recovery journal has reached its size limit",
+        ));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(windows)]
+    imperium_ipc::restrict_to_current_user(temp.path())?;
+    validate_file(temp.path(), &temp.as_file().metadata()?)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dir.join(name.filename()))
+        .map_err(|error| error.error)
+}
+
+fn read_records(dir: &Path, name: SnapshotName) -> io::Result<Records> {
+    let file = dir.join(name.filename());
     match fs::symlink_metadata(&file) {
-        Ok(meta) if meta.is_file() && !is_link(&meta) && private(&meta) && single_link(&meta) => {}
-        Ok(_) => {
-            return Err(invalid(
-                "the GPU recovery journal is not a private regular file",
-            ));
-        }
+        Ok(meta) => validate_file(&file, &meta)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => return Err(error),
     }
-    // Reuse the bounded no-follow reader. The file name is constant, even for arbitrary model IDs.
-    let name = FILE_NAME.parse::<SecretName>().map_err(io::Error::other)?;
+    // Reuse the bounded no-follow reader. The file name is constant for arbitrary model IDs.
+    let name = name
+        .filename()
+        .parse::<SecretName>()
+        .map_err(io::Error::other)?;
     let text = DirectorySecrets::new(dir)
         .read(&name)
         .map_err(io::Error::other)?
@@ -179,51 +249,6 @@ fn read_records(dir: &Path) -> io::Result<BTreeMap<String, RecoveryPause>> {
     Ok(records)
 }
 
-fn validate_directory(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || is_link(&meta) || !private(&meta) {
-        return Err(invalid(
-            "the GPU recovery directory is not a private regular directory",
-        ));
-    }
-    Ok(())
-}
-
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
-}
-
-#[cfg(unix)]
-fn private(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o077 == 0
-}
-
-#[cfg(not(unix))]
-fn private(_meta: &fs::Metadata) -> bool {
-    // Inherits the existing App data directory's ACL on Windows.
-    true
-}
-
-#[cfg(unix)]
-fn single_link(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.nlink() == 1
-}
-
-#[cfg(not(unix))]
-fn single_link(_meta: &fs::Metadata) -> bool {
-    true
-}
-
 fn valid_model_id(model: &str) -> bool {
     !model.is_empty() && model.len() <= MAX_MODEL_ID_BYTES
 }
@@ -232,53 +257,12 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn journal(data: &Path, text: &str) -> PathBuf {
-        let dir = prepare_gpu_recovery_dir(data).unwrap();
-        let temp = tempfile::NamedTempFile::new_in(&dir).unwrap();
-        fs::write(temp.path(), text).unwrap();
-        let path = dir.join(FILE_NAME);
-        temp.persist(&path).unwrap();
-        path
+fn live_request(cancelled: impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the model test was cancelled",
+        ));
     }
-
-    #[test]
-    fn only_a_missing_journal_in_a_verified_directory_counts_as_empty() {
-        let data = tempfile::tempdir().unwrap();
-        assert!(
-            RecoveryStore::open(data.path())
-                .unwrap()
-                .records()
-                .is_empty()
-        );
-        for body in [
-            "",
-            "{",
-            r#"{"version":2,"paused":[]}"#,
-            r#"{"version":1,"paused":[{"model_id":"","reason":"device_lost"}]}"#,
-            r#"{"version":1,"paused":[{"model_id":"m","reason":"wrong"}]}"#,
-            r#"{"version":1,"paused":[{"model_id":"m","reason":"device_lost"},{"model_id":"m","reason":"crash_burst"}]}"#,
-        ] {
-            journal(data.path(), body);
-            assert!(RecoveryStore::open(data.path()).is_err(), "{body}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symbolic_link_and_a_non_file_are_refused() {
-        let data = tempfile::tempdir().unwrap();
-        let valid = journal(data.path(), r#"{"version":1,"paused":[]}"#);
-        let alternate = data.path().join("ordinary.json");
-        fs::rename(&valid, &alternate).unwrap();
-        std::os::unix::fs::symlink(&alternate, &valid).unwrap();
-        assert!(RecoveryStore::open(data.path()).is_err());
-
-        fs::remove_file(&valid).unwrap();
-        fs::create_dir(&valid).unwrap();
-        assert!(RecoveryStore::open(data.path()).is_err());
-    }
+    Ok(())
 }

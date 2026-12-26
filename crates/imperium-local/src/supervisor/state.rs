@@ -93,6 +93,8 @@ pub(super) struct Loaded {
     /// A call found its server gone ([`Server::exited`]): no call takes a slot on it until the
     /// residency controller unloads it ([`Reason::Crashed`]).
     pub(super) crashed: bool,
+    /// Ready but waiting for its qualified Test to durably clear the pause.
+    pub(super) recovering: bool,
     /// The draft model it runs with, if any.
     pub(super) draft: Option<String>,
     /// Why a configured draft is not in use.
@@ -101,7 +103,7 @@ pub(super) struct Loaded {
 
 impl Loaded {
     pub(super) fn in_use(&self) -> u32 {
-        self.pool.in_use()
+        self.pool.in_use().max(u32::from(self.recovering))
     }
 
     /// Why this server stopped serving, if observed by a request or by the server monitor.
@@ -116,7 +118,7 @@ impl Loaded {
 
     /// Whether its server stopped serving.
     pub(super) fn has_crashed(&self) -> bool {
-        self.crashed || self.exit_reason().is_some()
+        !self.recovering && (self.crashed || self.exit_reason().is_some())
     }
 
     /// The pool a call of `request` needs this server restarted with, when it does not fit the

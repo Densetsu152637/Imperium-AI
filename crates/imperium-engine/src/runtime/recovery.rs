@@ -126,7 +126,7 @@ mod tests {
                 axum::routing::post(|| async {
                     concat!(
                         "data: {\"choices\":[{\"delta\":{\"content\":\"begin\"}}]}\n\n",
-                        "data: {\"error\":{\"message\":\"VK_ERROR_DEVICE_LOST\"}}\n\n"
+                        "data: {\"choices\":\"wrong type\",\"error\":{\"message\":\"VK_ERROR_DEVICE_LOST synthetic private diagnostic\"}}\n\n"
                     )
                 }),
             )
@@ -135,7 +135,7 @@ mod tests {
                 axum::routing::post(|| async {
                     concat!(
                         "data: {\"choices\":[{\"text\":\"begin\"}]}\n\n",
-                        "data: {\"error\":{\"message\":\"VK_ERROR_DEVICE_LOST\"}}\n\n"
+                        "data: {\"usage\":7,\"error\":{\"message\":\"VK_ERROR_DEVICE_LOST synthetic private diagnostic\"}}\n\n"
                     )
                 }),
             );
@@ -148,7 +148,7 @@ mod tests {
         let client = observe(
             Arc::new(LlamaCpp::new(reqwest::Client::new(), endpoint)),
             Some(Arc::new(|detail| {
-                assert_eq!(detail, "VK_ERROR_DEVICE_LOST");
+                assert_eq!(detail, "VK_ERROR_DEVICE_LOST synthetic private diagnostic");
                 Some("Use Test after restoring the graphics device.".to_owned())
             })),
         );
@@ -184,6 +184,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(raw_text, "begin");
         for error in [chat, raw] {
+            assert!(!format!("{error:?} {error}").contains("synthetic private diagnostic"));
             assert!(matches!(error, ModelError::NoAnswer(message) if message.contains("Use Test")));
         }
         served.abort();

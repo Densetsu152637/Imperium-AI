@@ -61,4 +61,4 @@ What changed
 - 2026-12-22 AUTO-NOABLIT: step 5: the "refusals removed" badge, also from the repository's tags. Not yet walked.
 - 2026-12-23 RT-OPT/surface: a llama.cpp row shows its tuning state, with Tune, Re-tune and Cancel (step 11). Not yet walked.
 - 2026-12-23 LAND-547: "Use" is "Make default"; models the runtime is too old for. Not walked.
-- 2026-12-26 #839: step 8 shows a graphics recovery pause and uses Test to retry. Not yet walked.
+- 2026-12-26 #839: step 8 shows the graphics recovery pause until Test has started the model and saved the clearance. Other models can load while that save is pending if they fit. The cross-client recovery journey awaits its walk.

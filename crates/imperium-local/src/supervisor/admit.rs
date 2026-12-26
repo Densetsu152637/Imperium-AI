@@ -360,6 +360,15 @@ impl Supervisor {
         let priority = request.priority;
         let not_loaded = || Err(AcquireError::NotLoaded(id.to_string()));
         let mut state = lock(&self.state);
+        if state.loaded.get(id).is_some_and(|entry| entry.recovering) {
+            return if may_load {
+                Err(AcquireError::Failed(
+                    "A test is already verifying this model's recovery.".into(),
+                ))
+            } else {
+                not_loaded()
+            };
+        }
         let behind = state.behind_another_model(ticket.seq, id, priority);
         if !state.loaded.contains_key(id) {
             if !may_load {

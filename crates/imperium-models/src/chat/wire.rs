@@ -2,23 +2,37 @@
 
 use super::*;
 
+/// Error fields take precedence over the success shape. Decoder wording is fixed because
+/// serde errors can include the received value, even without the original payload appended.
+pub(crate) fn decode_chunk<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, ModelError> {
+    let value: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|_| ModelError::Decode("the endpoint sent invalid JSON".to_owned()))?;
+    if let Some(error) = stream_failure(&value["error"]) {
+        return Err(ModelError::Stream(error));
+    }
+    serde_json::from_value(value)
+        .map_err(|_| ModelError::Decode("the endpoint sent an invalid stream frame".to_owned()))
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_success_fields_cannot_expose_their_values() {
+    let invalid = r#"{"choices":"synthetic private choice"}"#;
+    for error in [
+        decode_chunk::<StreamChunk>(invalid).unwrap_err(),
+        decode_chunk::<CompletionChunk>(invalid).unwrap_err(),
+    ] {
+        assert!(matches!(error, ModelError::Decode(_)));
+        assert!(!format!("{error:?} {error}").contains("synthetic private choice"));
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
-    #[serde(default)]
-    error: serde_json::Value,
-}
-
-impl StreamChunk {
-    pub(crate) fn check_error(&self) -> Result<(), ModelError> {
-        match stream_failure(&self.error) {
-            Some(detail) => Err(ModelError::Stream(detail)),
-            None => Ok(()),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,17 +77,6 @@ pub(crate) struct CompletionChunk {
     choices: Vec<CompletionChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
-    #[serde(default)]
-    error: serde_json::Value,
-}
-
-impl CompletionChunk {
-    pub(crate) fn check_error(&self) -> Result<(), ModelError> {
-        match stream_failure(&self.error) {
-            Some(detail) => Err(ModelError::Stream(detail)),
-            None => Ok(()),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]

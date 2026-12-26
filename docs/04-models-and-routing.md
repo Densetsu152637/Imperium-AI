@@ -1186,11 +1186,15 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
 - **Server operator recovery.** The daemon keeps pauses across restarts in
   `gpu-recovery/paused.json` under its data directory. Once the GPU is ready,
   stop the service, remove only the matching `model_id` entry from the JSON
-  file’s `paused` array, and start the service with the same data volume. Keep
-  the journal's version, private permissions and all other entries. A daemon restart alone leaves
-  the pause in place. The daemon blocks automatic loading if it cannot verify
-  the journal. If it reports a failed write, the pause stays in effect for the
-  running daemon. Restore journal access before restarting. The journal is
+  file’s `paused` array. If `gpu-recovery/clearing.json` contains the same model,
+  remove the matching entry from its `paused` array too. This second file keeps an
+  interrupted clearance paused. Start the service with the same data volume.
+  Keep both files' versions, private permissions and all other entries. A restart
+  alone leaves the pause in place. Windows checks that only the daemon account and
+  trusted host administrators can access the journal, and that other accounts
+  cannot replace its containing path. The daemon blocks automatic loading if it
+  cannot verify the journal. If it reports a failed write, the pause stays in effect
+  for the running daemon. Restore journal access before restarting. The journal is
   protected from agent file tools and OS- or container-isolated commands.
   An operator with data-volume access, and code already trusted to run with the
   daemon account’s unrestricted filesystem rights, can edit it.

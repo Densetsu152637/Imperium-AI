@@ -60,6 +60,7 @@ impl Supervisor {
         let mut loaded: Vec<_> = state
             .loaded
             .iter()
+            .filter(|(_, loaded)| !loaded.recovering)
             .map(|(id, loaded)| {
                 let claimed = Presence::claims(&users, id, &loaded.batch, None) != Claim::None;
                 let idle_for =

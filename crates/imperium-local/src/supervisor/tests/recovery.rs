@@ -238,6 +238,7 @@ async fn accepted_loss_observations_and_crash_bursts_survive_supervisor_restart(
             _ => unreachable!(),
         }
         assert!(first.recovery_problem("a").is_some(), "{source}");
+        first.finish_recovery_writes().await;
         drop(first);
 
         let resumed = Arc::new(FakeLauncher::default());
@@ -261,6 +262,7 @@ async fn a_successful_user_test_clears_only_its_durable_pause() {
     for id in ["a", "b"] {
         assert!(first.acquire(id, "agent").await.is_err());
     }
+    first.finish_recovery_writes().await;
     drop(first);
 
     let restarted = supervisor(Arc::new(FakeLauncher::default()));
@@ -290,6 +292,7 @@ async fn failed_durable_clear_stops_the_replacement_and_leaves_the_pause() {
     *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
     assert!(runtime.acquire("a", "agent").await.is_err());
     *lock(&launcher.start_error) = None;
+    runtime.flush_recovery_writes().await;
 
     let journal = data.path().join(GPU_RECOVERY_DIR).join("paused.json");
     let preserved = journal.with_extension("saved");
@@ -327,7 +330,9 @@ async fn a_failed_pause_write_still_blocks_the_live_supervisor() {
     std::fs::create_dir(&journal).unwrap();
 
     *lock(&launcher.start_error) = Some("VK_ERROR_DEVICE_LOST".into());
-    let error = runtime.acquire("a", "agent").await.unwrap_err();
+    assert!(runtime.acquire("a", "agent").await.is_err());
+    runtime.flush_recovery_writes().await;
+    let error = runtime.recovery_problem("a").unwrap();
     assert!(error.contains("live pause"), "{error}");
     *lock(&launcher.start_error) = None;
     assert!(runtime.acquire("a", "different/agent").await.is_err());
@@ -366,9 +371,137 @@ async fn a_failed_or_cancelled_user_test_keeps_the_durable_pause() {
     assert_eq!(launcher.launches.load(Ordering::SeqCst), 3);
     abandoned.abort();
     assert!(abandoned.await.unwrap_err().is_cancelled());
+    runtime.finish_recovery_writes().await;
     drop(runtime);
 
     let restarted = supervisor(Arc::new(FakeLauncher::default()));
     restarted.use_recovery_store(data.path());
     assert!(restarted.recovery_problem("a").is_some());
+}
+
+#[tokio::test]
+async fn a_stalled_pause_write_leaves_other_models_available_and_shutdown_drains_it() {
+    use super::super::recovery::RecoveryPause;
+    use super::super::recovery_store::SnapshotName;
+
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    let (held, writing) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut held = Some(held);
+    store.after_install = Some(Box::new(move |name, _| {
+        if name == SnapshotName::Paused
+            && let Some(held) = held.take()
+        {
+            let _ = held.send(());
+            resume
+                .recv_timeout(Duration::from_secs(8))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }));
+    // Room for both fake models so the only possible wait is the held write.
+    let runtime = Supervisor::start(
+        vec![model("a", 3), model("b", 3)],
+        settings(),
+        Runtimes::default(),
+        &hardware(),
+        Arc::new(FakeLauncher::default()),
+    );
+    runtime.install_recovery_store(Ok(store));
+    let failed = runtime.acquire("a", "first").await.unwrap();
+    assert!(failed.failure_reporter.as_ref().unwrap()("VK_ERROR_DEVICE_LOST").is_some());
+    tokio::time::timeout(Duration::from_secs(3), writing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.recovery_problem("a").is_some());
+
+    let healthy = tokio::time::timeout(Duration::from_secs(3), runtime.acquire("b", "other"))
+        .await
+        .expect("a healthy new model does not wait for a journal write")
+        .unwrap();
+    drop(healthy);
+
+    let finishing = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.finish_recovery_writes().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!finishing.is_finished());
+    release.send(()).unwrap();
+    finishing.await.unwrap();
+    assert_eq!(
+        RecoveryStore::open(data.path()).unwrap().records().get("a"),
+        Some(&RecoveryPause::DeviceLost)
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_recovery_clear_does_not_claim_the_swap_gate() {
+    use super::super::recovery::RecoveryPause;
+    use super::super::recovery_store::SnapshotName;
+
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    store
+        .pause("a".to_owned(), RecoveryPause::DeviceLost)
+        .unwrap();
+    let (held, writing) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut held = Some(held);
+    store.after_install = Some(Box::new(move |name, records| {
+        if name == SnapshotName::Paused
+            && !records.contains_key("a")
+            && let Some(held) = held.take()
+        {
+            let _ = held.send(());
+            resume
+                .recv_timeout(Duration::from_secs(8))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }));
+    let runtime = Supervisor::start(
+        vec![model("a", 3), model("b", 3)],
+        settings(),
+        Runtimes::default(),
+        &hardware(),
+        Arc::new(FakeLauncher::default()),
+    );
+    runtime.install_recovery_store(Ok(store));
+    let tested = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.acquire_for_test("a", LocalRequest::default()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), writing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.recovery_problem("a").is_some());
+    assert!(runtime.loaded().is_empty());
+    assert!(runtime.acquire("a", "another").await.is_err());
+    assert!(
+        runtime
+            .acquire_for_test("a", LocalRequest::default())
+            .await
+            .is_err()
+    );
+
+    let healthy = tokio::time::timeout(Duration::from_secs(3), runtime.acquire("b", "other"))
+        .await
+        .expect("a healthy new model does not wait for another model's clear")
+        .unwrap();
+    release.send(()).unwrap();
+    let recovered = tested.await.unwrap().unwrap();
+    assert!(runtime.recovery_problem("a").is_none());
+    assert_eq!(runtime.loaded().len(), 2);
+    drop((healthy, recovered));
+    runtime.finish_recovery_writes().await;
+    assert!(
+        RecoveryStore::open(data.path())
+            .unwrap()
+            .records()
+            .is_empty()
+    );
 }

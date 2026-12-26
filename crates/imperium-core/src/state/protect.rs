@@ -161,15 +161,13 @@ fn protect_gpu_recovery(paths: &Paths, hidden: &mut Vec<PathBuf>) {
         &path,
         "this folder holds the daemon's GPU recovery journal; only the service operator can edit it",
     );
-    match prepare_gpu_recovery_dir(paths.data_dir()) {
-        Ok(dir) => {
-            imperium_tools::require_present([dir.clone()]);
-            hidden.push(dir);
-        }
-        Err(error) => {
-            tracing::warn!(kind = ?error.kind(), "could not prepare the GPU recovery directory");
-        }
-    }
+    let dir = prepare_gpu_recovery_dir(paths.data_dir()).unwrap_or_else(|error| {
+        tracing::warn!(kind = ?error.kind(), "could not prepare the GPU recovery directory");
+        path
+    });
+    // Even an unusable existing journal must remain hidden until an operator repairs it.
+    imperium_tools::require_present([dir.clone()]);
+    hidden.push(dir);
 }
 
 /// Keeps what would hand a command the daemon out of the OS isolation tier: the endpoint file

@@ -1,6 +1,7 @@
 //! Planning and carrying out a load, including the swaps it needs.
 
 use super::recovery::uses_gpu;
+use super::recovery_load::Publication;
 use super::*;
 use crate::preflight::{self, Need};
 use crate::residency::device_lost;
@@ -311,13 +312,16 @@ impl Supervisor {
         let seconds = booted.seconds;
         let bytes = booted.placement.vram_bytes + booted.placement.ram_bytes;
         let moved = self.load_move(&boot, &booted);
-        let loaded = loaded_entry(&boot, holder, booted, pool, key, launch, stale);
-        let published = lock(&self.state).publish_load(&model.id, call, mode, loaded, seconds);
-        if let Err(problem) = published {
-            return Err(self
-                .cancel_unpublished(&model.id, lease, &*server, moved, problem)
-                .await);
-        }
+        let publication = Publication {
+            id: &model.id,
+            call,
+            loaded: loaded_entry(&boot, holder, booted, pool, key, launch, stale),
+            seconds,
+        };
+        let swapping = match self.publish_when_ready(publication, mode, swapping).await {
+            Ok(swapping) => swapping,
+            Err(problem) => return Err(self.cancel_unpublished(&model.id, moved, problem)),
+        };
         lock(&self.memory).load_ended(&model.id, true);
         self.record(moved);
         drop(swapping);
@@ -340,16 +344,7 @@ impl Supervisor {
         Ok(self.restore(&model.id, holder, lease, restore, cause).await)
     }
 
-    async fn cancel_unpublished(
-        &self,
-        model: &str,
-        lease: LocalLease,
-        server: &dyn Server,
-        moved: Move,
-        problem: String,
-    ) -> String {
-        drop(lease);
-        server.stop().await;
+    fn cancel_unpublished(&self, model: &str, moved: Move, problem: String) -> String {
         lock(&self.memory).load_ended(model, false);
         self.record(Move::failed(moved.action, Reason::Crashed, problem.clone()));
         self.changed.notify_waiters();
@@ -710,6 +705,7 @@ fn loaded_entry(
         squeezed: boot.squeezed,
         promoting: false,
         crashed: false,
+        recovering: false,
         draft: booted.draft_used,
         draft_notice: booted.draft_notice,
     }
