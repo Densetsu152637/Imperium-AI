@@ -241,27 +241,58 @@ test("an error beside an empty state is never left out: the body scrolls to it",
   const alert = preview.getByRole("alert");
   await expect(alert).toBeInViewport({ ratio: 0.95 });
   await expect(address).toBeFocused();
+  await expect(address).toBeInViewport({ ratio: 1 });
   // Focus elsewhere: the notice is the only copy of the error, so it is not moved outside the clip.
   await page.getByRole("banner").getByRole("button", { name: "Settings" }).focus();
   const body = page.locator("#panel-body-preview");
   await expect(body).toHaveAttribute("tabindex", "0");
+  await body.evaluate((element) => element.scrollTo({ top: element.scrollHeight, behavior: "instant" }));
+  await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   await alert.scrollIntoViewIfNeeded();
   // Most of it at once: the notice can be a little taller than a stacked panel's body, which then scrolls over it.
   await expect(alert).toBeInViewport({ ratio: 0.8 });
-  expect(await body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+});
+
+test("Preview keeps a focused address and a two-line error in view in a short rail", async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 700 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  await address.fill("ftp://localhost:5173");
+  await address.press("Enter");
+  await expect(address).toBeFocused();
+  await expect(address).toBeInViewport({ ratio: 1 });
+
+  const message = preview.getByRole("alert").getByText("Only http and https pages can be previewed.");
+  await expect(message).toBeInViewport({ ratio: 1 });
+  expect(await message.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const boxes = Array.from(range.getClientRects());
+    const scrollBox = element.getBoundingClientRect();
+    const panelBox = element.closest(".panel-body")!.getBoundingClientRect();
+    const railBox = element.closest(".rail")!.getBoundingClientRect();
+    const top = Math.max(0, scrollBox.top, panelBox.top, railBox.top);
+    const bottom = Math.min(window.innerHeight, scrollBox.bottom, panelBox.bottom, railBox.bottom);
+    return boxes.length === 2 && boxes.every((line) => line.top >= top - 1 && line.bottom <= bottom + 1);
+  })).toBe(true);
 });
 
 test("releasing a trim preserves existing rail clipping", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 860 });
   await openApp(page);
-  const preview = page.locator('.rail .panel[data-panel="preview"]');
-  const address = preview.getByRole("textbox", { name: "Preview address" });
-  await address.fill("https://example.com");
-  await address.press("Enter");
-  await expect(preview.getByRole("alert")).toBeAttached();
-  await page.getByRole("banner").getByRole("button", { name: "Settings" }).focus();
   const body = page.locator("#panel-body-preview");
-  await body.evaluate((element) => element.scrollTo({ top: 0, behavior: "instant" }));
+  await revealBody(body);
+  // Make the resting edge cross a control at a fixed position, independent of the real panel's
+  // current wrapping and of the layout reserved for its validation message.
+  await body.evaluate((element) => {
+    const probe = document.createElement("button");
+    probe.textContent = "Trim probe";
+    Object.assign(probe.style, { position: "absolute", top: `${element.clientHeight - 12}px`, height: "24px" });
+    const tail = document.createElement("div");
+    Object.assign(tail.style, { position: "absolute", top: `${element.clientHeight + 80}px`, height: "4px" });
+    element.append(probe, tail);
+  });
   const geometry = () => body.evaluate((element) => {
     const rail = element.closest<HTMLElement>(".rail")!;
     const bottom = rail.getBoundingClientRect().top + rail.clientTop + rail.clientHeight;
@@ -299,6 +330,8 @@ test("Preview wraps a long invalid address in its alert", async ({ page }) => {
   await address.press("Enter");
   const alert = preview.getByRole("alert");
   await expect(alert).toContainText(`${invalid} is not a URL. Try http://localhost:5173.`);
+  await expect(address).toBeFocused();
+  await expect(address).toBeInViewport({ ratio: 1 });
   const message = alert.getByText(/is not a URL/);
   await expect.poll(() => message.evaluate((element) => {
     const range = document.createRange();
@@ -307,6 +340,10 @@ test("Preview wraps a long invalid address in its alert", async ({ page }) => {
     const lines = Array.from(range.getClientRects());
     return lines.length > 1 && lines.every((line) => line.left >= bounds.left - 1 && line.right <= bounds.right + 1);
   })).toBe(true);
+  const text = alert.getByRole("group", { name: "Preview error text" });
+  await text.focus();
+  await text.press("End");
+  await expect.poll(() => text.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
 test("populated panels expose whole content at every window size", async ({ page, daemon }) => {
