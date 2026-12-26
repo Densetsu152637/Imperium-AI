@@ -27,8 +27,12 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::ToolError;
 
+#[cfg(windows)]
+mod browser;
 mod groups;
 mod process;
+#[cfg(windows)]
+pub use browser::BrowserTree;
 
 pub(crate) use groups::{ContainerGuard, SessionClaim, container_run, quietly};
 use groups::{enter, session_held, warn_session};
@@ -60,6 +64,15 @@ pub struct CapScope {
     /// The MCP server a unit of the `mcp` class runs, by name: a server's own caps are the
     /// user's setting for that name.
     pub server: Option<String>,
+    /// Inline values attached to the user's local connector configuration.
+    pub mcp_caps: McpCaps,
+}
+
+/// Optional per-field caps for a user's local MCP server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McpCaps {
+    pub memory_mb: Option<u64>,
+    pub processes: Option<u64>,
 }
 
 tokio::task_local! {
@@ -131,6 +144,11 @@ pub struct LimitNotice {
 pub trait CapSource: Send + Sync {
     /// The caps for a unit of `class`; `None` is no unit (`limits.mode = "off"`).
     fn plan(&self, class: CapClass, scope: &CapScope) -> Option<Plan>;
+    /// Whether a missing browser cap plan is an admission failure.
+    fn requires_browser_unit(&self) -> bool {
+        false
+    }
+
     /// Reports what a cap did.
     fn notice(&self, notice: LimitNotice);
 }
@@ -155,6 +173,23 @@ fn source() -> Option<&'static Arc<dyn CapSource>> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn refuse_browser_without_plan(source: &dyn CapSource) -> String {
+    let message = "refused_start: required browser resource caps are unavailable".to_owned();
+    source.notice(LimitNotice {
+        session_id: None,
+        agent_id: None,
+        class: Class::Browser.as_str(),
+        unit: "the browser".into(),
+        limit: Limit::Unmeasured.as_str(),
+        value: 0,
+        peak: 0,
+        action: "refused_start",
+        setting: "limits.browser.memory_mb".into(),
+        message: message.clone(),
+    });
+    message
 }
 
 /// The `near_limit` text.
@@ -479,6 +514,12 @@ impl Capped {
         let plan =
             source().and_then(|source| source.plan(spec.class, spec.scope).map(|p| (source, p)));
         let Some((source, plan)) = plan else {
+            if spec.class == Class::Browser
+                && let Some(source) = source()
+                && source.requires_browser_unit()
+            {
+                return Err(ToolError::Io(refuse_browser_without_plan(source.as_ref())));
+            }
             command
                 .stdin(stdin)
                 .stdout(stdout)

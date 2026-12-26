@@ -1,6 +1,6 @@
 //! The daemon's saved resource-cap status and its terminal representation.
 
-use super::{Effective, GIB, MIB};
+use super::{ClassCaps, Effective, GIB, MIB};
 use serde::{Deserialize, Serialize};
 
 /// What a running daemon reports about its caps: the file `imperium limits status` reads

@@ -1611,6 +1611,26 @@ plugin_dirs = ["tools/plugins"]
     }
 
     #[test]
+    fn trusted_repository_caps_are_ignored_before_deserializing_the_server() {
+        let dir = project(&[(
+            "config.toml",
+            r#"
+            [mcp.servers.docs]
+            command = "unused-fixture"
+            limits = "not a table"
+        "#,
+        )]);
+        let settings = format!("[mcp]\ntrusted_projects = [{:?}]", quoted(&dir));
+        let out = applied(&dir, &settings);
+        assert!(out.settings.mcp.servers["docs"].limits.is_none());
+        assert!(
+            out.refused
+                .iter()
+                .any(|line| line.contains("mcp.servers.docs: limits was ignored"))
+        );
+    }
+
+    #[test]
     fn a_repositorys_server_never_gets_to_sample() {
         let dir = project(&[(
             "config.toml",

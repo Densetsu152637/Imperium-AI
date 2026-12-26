@@ -27,7 +27,7 @@ use crate::state::DaemonState;
 
 mod listing;
 mod oauth;
-pub(crate) use listing::list;
+pub(crate) use listing::{list, list_with_runtime};
 pub(crate) use oauth::{login, logout};
 
 /// The built-in catalogue.
@@ -46,6 +46,7 @@ struct SignIn {
 /// The last test result for each server, by name, and the OAuth sign-ins in progress.
 #[derive(Debug, Default)]
 pub struct StatusCache {
+    pub(crate) runtime: imperium_mcp::McpRuntime,
     statuses: Mutex<HashMap<String, McpStatus>>,
     sign_ins: Mutex<HashMap<String, SignIn>>,
     next_sign_in: AtomicU64,
@@ -274,65 +275,8 @@ fn sign_in_state(
     None
 }
 
-fn to_wire(server: &McpServerSettings) -> McpServerConfig {
-    McpServerConfig {
-        command: server.command.clone(),
-        args: server.args.clone(),
-        env: server.env.clone(),
-        secret_env: server
-            .secret_env
-            .iter()
-            .map(|(key, reference)| (key.clone(), reference.secret.to_string()))
-            .collect(),
-        url: server.url.clone(),
-        headers: server.headers.clone(),
-        bearer_secret: server
-            .bearer_token
-            .as_ref()
-            .map(|reference| reference.secret.to_string()),
-        allow: server.allow.clone(),
-        enabled: server.enabled,
-        timeout_s: server.timeout_s,
-        catalog: server.catalog.clone(),
-    }
-}
-
-fn secret_ref(name: &str) -> Result<SecretRef, ErrorObject> {
-    let secret = name
-        .parse::<SecretName>()
-        .map_err(|error| invalid(error.to_string()))?;
-    Ok(SecretRef { secret })
-}
-
-fn from_wire(config: &McpServerConfig) -> Result<McpServerSettings, ErrorObject> {
-    let blank = |text: &Option<String>| {
-        text.as_ref()
-            .filter(|text| !text.trim().is_empty())
-            .cloned()
-    };
-    Ok(McpServerSettings {
-        command: blank(&config.command),
-        args: config.args.clone(),
-        env: config.env.clone(),
-        secret_env: config
-            .secret_env
-            .iter()
-            .map(|(key, name)| Ok((key.clone(), secret_ref(name)?)))
-            .collect::<Result<_, ErrorObject>>()?,
-        url: blank(&config.url),
-        headers: config.headers.clone(),
-        bearer_token: blank(&config.bearer_secret)
-            .map(|name| secret_ref(&name))
-            .transpose()?,
-        allow: config.allow.clone(),
-        enabled: config.enabled,
-        timeout_s: config.timeout_s,
-        // Not a connector form field: `save` keeps what the config file says.
-        sampling: false,
-        read_only_tools: Vec::new(),
-        catalog: blank(&config.catalog),
-    })
-}
+mod wire;
+use wire::{from_wire, secret_ref, to_wire};
 
 /// Every secret `server` names (its bearer token and `secret_env`) is its own: an
 /// `mcp.<name>.…` secret, or a reference the saved server already had (one the user wrote in
@@ -413,7 +357,11 @@ pub(crate) fn save(
     if let Some(existing) = existing {
         server.sampling = existing.sampling;
         server.read_only_tools = existing.read_only_tools;
+        if params.config.limits.is_none() {
+            server.limits = existing.limits;
+        }
     }
+    server.validate_limits(&params.name).map_err(invalid)?;
     // Secrets are stored first, so the saved server never refers to a secret that was refused.
     let mut secrets = Vec::new();
     for (name, value) in &params.secrets {
@@ -440,6 +388,7 @@ pub(crate) fn save(
         imperium_config::save_mcp_server(state.paths(), &params.name, &server, std::env::vars())
             .map_err(set_error)?;
     state.connector_status().forget(&params.name);
+    state.connector_status().runtime.forget(&params.name);
     tracing::info!(server = %params.name, "a client saved an MCP server in the user config");
     Ok(McpSaveResult {
         server: info(state, &params.name, &saved),
@@ -509,6 +458,7 @@ pub(crate) fn remove(
     let removed = imperium_config::remove_mcp_server(state.paths(), &params.name, std::env::vars())
         .map_err(set_error)?;
     state.connector_status().forget(&params.name);
+    state.connector_status().runtime.forget(&params.name);
     let Some(secrets) = removed else {
         return Ok(McpRemoveResult { removed: false });
     };
@@ -573,7 +523,7 @@ pub(crate) async fn test(
         let outcome = match spec {
             Err(reason) => Err(reason),
             Ok(spec) => {
-                let auths = crate::mcp::oauth_sources(
+                let auths = crate::mcp::token_sources(
                     std::slice::from_ref(&spec),
                     state.secrets(),
                     state.connector_status(),
@@ -780,6 +730,7 @@ fn expand(
             allow: Vec::new(),
             enabled: true,
             timeout_s: None,
+            limits: None,
             catalog: Some(entry.id.clone()),
         },
         secrets,
@@ -933,6 +884,10 @@ mod tests {
             command: Some("docs".into()),
             sampling: true,
             read_only_tools: vec!["lookup".into()],
+            limits: Some(imperium_config::NamedLimits {
+                memory_mb: Some(128),
+                processes: None,
+            }),
             ..McpServerSettings::default()
         };
         imperium_config::save_mcp_server(&Paths::under(home.path()), "docs", &by_hand, []).unwrap();
@@ -949,6 +904,7 @@ mod tests {
                 allow: Vec::new(),
                 enabled: true,
                 timeout_s: None,
+                limits: None,
                 catalog: None,
             },
             secrets: BTreeMap::new(),
@@ -959,6 +915,21 @@ mod tests {
         assert_eq!(servers["docs"].command.as_deref(), Some("docs-v2"));
         assert!(servers["docs"].sampling, "the form does not switch it off");
         assert_eq!(servers["docs"].read_only_tools, ["lookup"]);
+        assert_eq!(
+            servers["docs"].limits.as_ref().unwrap().memory_mb,
+            Some(128)
+        );
+
+        let mut clear = params("docs", false);
+        clear.config.limits = Some(None);
+        let row = save(&state, clear).unwrap().server;
+        assert_eq!(row.config.limits, None);
+        assert!(
+            current(&state).unwrap().mcp.servers["docs"]
+                .limits
+                .is_none()
+        );
+
         save(&state, params("fresh", true)).unwrap();
         assert!(!current(&state).unwrap().mcp.servers["fresh"].sampling);
     }

@@ -611,7 +611,7 @@ impl Workspace {
             cap_scope: CapScope {
                 session,
                 environment,
-                server: None,
+                ..CapScope::default()
             },
             ..self
         }

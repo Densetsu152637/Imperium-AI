@@ -149,6 +149,39 @@ pub struct NamedLimits {
     pub processes: Option<u64>,
 }
 
+impl NamedLimits {
+    pub(crate) fn validate(&self, key: &str) -> Result<(), String> {
+        if let Some(value) = self.memory_mb.filter(|&value| value < MIN_MEMORY_MB) {
+            return Err(format!(
+                "{key}.memory_mb: {value} MiB is below the {MIN_MEMORY_MB} MiB minimum"
+            ));
+        }
+        if let Some(value) = self.processes.filter(|&value| value < MIN_PROCESSES) {
+            return Err(format!(
+                "{key}.processes: {value} processes is below the minimum of {MIN_PROCESSES}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies per-server caps over a named or class MCP fallback.
+    #[must_use]
+    pub fn apply_to_mcp(&self, fallback: &ClassCaps) -> ClassCaps {
+        self.apply(fallback, MCP_TASKS_PER_PROCESS)
+    }
+
+    fn apply(&self, fallback: &ClassCaps, tasks_per_process: u64) -> ClassCaps {
+        ClassCaps {
+            memory_bytes: self.memory_mb.map_or(fallback.memory_bytes, mib),
+            processes: self.processes.map_or(fallback.processes, narrow_u32),
+            tasks: self.processes.map_or(fallback.tasks, |processes| {
+                narrow_u32(processes.saturating_mul(tasks_per_process))
+            }),
+            cpu_percent: fallback.cpu_percent,
+        }
+    }
+}
+
 /// `limits.environments."<id>"`: one environment's command caps (user layer only).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -380,19 +413,6 @@ impl LimitsSettings {
                 tasks: caps.tasks,
             }
         };
-        let named = |named: &NamedLimits, class: &ClassCaps, tasks_per_process: u64| {
-            let processes = named.processes.unwrap_or(u64::from(class.processes));
-            ClassCaps {
-                memory_bytes: named.memory_mb.map_or(class.memory_bytes, mib),
-                processes: narrow_u32(processes),
-                tasks: if named.processes.is_some() {
-                    narrow_u32(processes.saturating_mul(tasks_per_process))
-                } else {
-                    class.tasks
-                },
-                cpu_percent: class.cpu_percent,
-            }
-        };
         Effective {
             mode: self.mode,
             models_mode: self.models.mode,
@@ -401,7 +421,7 @@ impl LimitsSettings {
                 .mcp
                 .servers
                 .iter()
-                .map(|(name, limits)| (name.clone(), named(limits, &mcp, MCP_TASKS_PER_PROCESS)))
+                .map(|(name, limits)| (name.clone(), limits.apply_to_mcp(&mcp)))
                 .collect(),
             environments: self
                 .environments
@@ -409,7 +429,7 @@ impl LimitsSettings {
                 .map(|(id, env)| {
                     (
                         id.clone(),
-                        named(&env.commands, &commands, COMMAND_TASKS_PER_PROCESS),
+                        env.commands.apply(&commands, COMMAND_TASKS_PER_PROCESS),
                     )
                 })
                 .collect(),
@@ -470,21 +490,12 @@ impl LimitsSettings {
             processes(&format!("{group}.processes"), limits.processes)?;
         }
         memory("watchdog.reserve_mb", self.watchdog.reserve_mb)?;
-        let named = |key: String, limits: &NamedLimits| {
-            memory(
-                &format!("{key}.memory_mb"),
-                limits.memory_mb.map_or(Cap::Auto, Cap::Value),
-            )?;
-            processes(
-                &format!("{key}.processes"),
-                limits.processes.map_or(Cap::Auto, Cap::Value),
-            )
-        };
         for (name, limits) in &self.mcp.servers {
-            named(format!("mcp.servers.{name}"), limits)?;
+            limits.validate(&format!("limits.mcp.servers.{name}"))?;
         }
         for (id, env) in &self.environments {
-            named(format!("environments.{id}.commands"), &env.commands)?;
+            env.commands
+                .validate(&format!("limits.environments.{id}.commands"))?;
         }
         Ok(())
     }
@@ -869,6 +880,25 @@ mod tests {
         let text = parse("[limits]\ncommands.memory_mb = \"auto\"\nmcp.memory_mb = \"3072\"\n");
         assert_eq!(text.commands.memory_mb, Cap::Auto);
         assert_eq!(text.mcp.memory_mb, Cap::Value(3072));
+    }
+
+    #[test]
+    fn inline_mcp_caps_override_named_caps_field_by_field() {
+        let settings = parse(
+            "[limits.mcp]\nprocesses = 30\n[limits.mcp.servers.docs]\nmemory_mb = 256\nprocesses = 18",
+        );
+        let effective = settings.effective(8 * GIB);
+        let inline = NamedLimits {
+            memory_mb: Some(128),
+            processes: None,
+        };
+        let caps = inline.apply_to_mcp(&effective.servers["docs"]);
+        assert_eq!(
+            (caps.memory_bytes, caps.processes, caps.tasks),
+            (128 * MIB, 18, 18 * 16)
+        );
+        let by_class = inline.apply_to_mcp(&effective.mcp);
+        assert_eq!((by_class.memory_bytes, by_class.processes), (128 * MIB, 30));
     }
 
     #[test]

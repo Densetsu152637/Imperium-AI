@@ -607,18 +607,26 @@ impl imperium_tools::CapSource for LimitsState {
         if effective.mode == LimitMode::Off {
             return None;
         }
+        let inline_mcp;
         let caps = match class {
             Class::Command => scope
                 .environment
                 .as_ref()
                 .and_then(|environment| effective.environments.get(environment))
                 .unwrap_or(&effective.commands),
-            // A server's own caps are the user's setting for its name, wherever it is defined.
-            Class::Mcp => scope
-                .server
-                .as_ref()
-                .and_then(|server| effective.servers.get(server))
-                .unwrap_or(&effective.mcp),
+            Class::Mcp => {
+                let fallback = scope
+                    .server
+                    .as_ref()
+                    .and_then(|server| effective.servers.get(server))
+                    .unwrap_or(&effective.mcp);
+                inline_mcp = imperium_config::NamedLimits {
+                    memory_mb: scope.mcp_caps.memory_mb,
+                    processes: scope.mcp_caps.processes,
+                }
+                .apply_to_mcp(fallback);
+                &inline_mcp
+            }
             Class::Hook => &effective.hooks,
             Class::Browser => &effective.browser,
             Class::Search => &SEARCH_CAPS,
@@ -642,6 +650,10 @@ impl imperium_tools::CapSource for LimitsState {
                 .as_ref()
                 .map(|_| group_caps(&effective.session)),
         })
+    }
+
+    fn requires_browser_unit(&self) -> bool {
+        self.enforcing()
     }
 
     fn notice(&self, notice: LimitNotice) {

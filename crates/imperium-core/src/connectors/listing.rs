@@ -8,6 +8,15 @@ use super::{DaemonState, Duration, current, info};
 
 /// `mcp.list`.
 pub(crate) fn list(state: &DaemonState) -> McpListResult {
+    inventory(state, None)
+}
+
+/// The local user's inventory includes a sanitized summary of active session connectors.
+pub(crate) fn list_with_runtime(state: &DaemonState) -> McpListResult {
+    inventory(state, Some(&state.connector_status().runtime))
+}
+
+fn inventory(state: &DaemonState, runtime: Option<&imperium_mcp::McpRuntime>) -> McpListResult {
     let mut problems = Vec::new();
     let settings = current(state).unwrap_or_else(|error| {
         problems.push(error.message);
@@ -17,7 +26,29 @@ pub(crate) fn list(state: &DaemonState) -> McpListResult {
         .mcp
         .servers
         .iter()
-        .map(|(name, server)| info(state, name, server))
+        .map(|(name, server)| {
+            let mut row = info(state, name, server);
+            if server.enabled
+                && row.status.missing_secrets.is_empty()
+                && let Some(status) = runtime.and_then(|runtime| runtime.status(name))
+            {
+                let error = status.error();
+                row.status.state = if error.is_some() {
+                    "error"
+                } else {
+                    "connected"
+                }
+                .into();
+                row.status.error = error.map(str::to_owned);
+                row.status.checked_at = None;
+                if status == imperium_mcp::RuntimeStatus::NeedsSignIn
+                    && row.status.sign_in.is_none()
+                {
+                    row.status.sign_in = Some("needs_sign_in".into());
+                }
+            }
+            row
+        })
         .collect();
 
     let config_dir = state.paths().config_dir();

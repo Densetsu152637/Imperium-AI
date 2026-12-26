@@ -391,7 +391,14 @@ impl EnvironmentConfig {
         self.leftovers("mcp", mcp, "is not an environment setting");
     }
 
-    fn read_server(&mut self, name: String, value: Value) {
+    fn read_server(&mut self, name: String, mut value: Value) {
+        if let Some(table) = value.as_table_mut()
+            && table.remove("limits").is_some()
+        {
+            self.refuse(format!(
+                "mcp.servers.{name}: limits was ignored; only your own config sets server caps"
+            ));
+        }
         let mut server = match value.try_into::<McpServerSettings>() {
             Ok(server) => server,
             Err(error) => {
