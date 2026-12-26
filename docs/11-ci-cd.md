@@ -180,7 +180,8 @@ into that revision. Cargo uses the workspace lockfile. The workflow has read-onl
 access and uses no secrets. A CPU-only fixture must answer the launcher's loopback
 `/health` check and one chat request using synthetic input. The server reports the copy's
 executable and working directory. On Windows the test checks file sharing before and after
-shutdown, and a resource-only library lookup checks isolation from the original folder.
+shutdown. A native library lookup on Windows and Linux checks that the fixture resolves a
+sentinel beside the original executable and cannot resolve it from the approved copy.
 The runtime and policy unit tests run in the regular Rust suite.
 
 ### Merge rule on a pull request into `experimental`

@@ -72,18 +72,64 @@ fn environment_overrides(paths: &Paths) -> Vec<EnvironmentInfo> {
 /// its version (and, when that does not say, the user whether it has CUDA), and sets
 /// `runtime.ncm.custom_path`.
 pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
+    use_server_with(
+        path,
+        approval_context,
+        |question| confirm(question, false),
+        ncm_runtime::probe,
+    )
+}
+
+fn approval_context() -> anyhow::Result<(Paths, Vec<PathBuf>, Verdict)> {
     let caller = crate::local::refuse_for_agents("approving an ncm-server")?;
     refuse_unless_interactive(std::io::stdin().is_terminal())?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     let environments = environment_overrides(&paths);
-    let approval = approve_server(
-        &path,
+    let forbidden = agent_folders(&paths, &settings, &environments);
+    Ok((paths, forbidden, caller))
+}
+
+fn use_server_with(
+    path: PathBuf,
+    context: impl FnOnce() -> anyhow::Result<(Paths, Vec<PathBuf>, Verdict)>,
+    mut ask: impl FnMut(&str) -> anyhow::Result<bool>,
+    probe: impl FnOnce(&Path, &Path) -> ncm_runtime::Probe,
+) -> anyhow::Result<()> {
+    let (paths, forbidden, caller) = context()?;
+    let candidate = ncm_runtime::inspect(&path, &forbidden).map_err(anyhow::Error::msg)?;
+    let prompt = format!(
+        "ncm-server to approve (not run yet):\n  path:    {}\n  size:    {} bytes\n  SHA-256: {}\n\
+         Imperium copies it to {} and runs only that copy, checked against this hash at every \
+         launch.\nApprove this ncm-server?",
+        candidate.path.display(),
+        candidate.size,
+        candidate.sha256,
+        ncm_runtime::copy_dir(paths.data_dir(), &candidate.sha256).display()
+    );
+    if !ask(&prompt)? {
+        bail!("not approved; nothing changed");
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let approval = ncm_runtime::approve(
         paths.data_dir(),
-        &agent_folders(&paths, &settings, &environments),
+        &candidate,
+        now,
         caller,
-        || confirm("Approve this ncm-server?", false),
-    )?;
+        probe,
+        |version| {
+            let question = format!(
+                "Its version ({}) does not say whether it was built with `--features cuda`. Was \
+                 it?",
+                version.unwrap_or("no answer to --version")
+            );
+            // An answer that cannot be read leaves no approval behind.
+            ask(&question).map_err(|error| error.to_string())
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
     imperium_config::set_user_setting(
         &paths,
         "runtime.ncm.custom_path",
@@ -102,50 +148,6 @@ pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
         approval.sha256
     );
     Ok(())
-}
-
-/// Inspects the supplied path and asks for the hash approval before installing or probing it.
-fn approve_server(
-    path: &Path,
-    data_dir: &Path,
-    forbidden: &[PathBuf],
-    caller: Verdict,
-    confirm_hash: impl FnOnce() -> anyhow::Result<bool>,
-) -> anyhow::Result<ncm_runtime::Approval> {
-    let candidate = ncm_runtime::inspect(path, forbidden).map_err(anyhow::Error::msg)?;
-    println!("ncm-server to approve (not run yet):");
-    println!("  path:    {}", candidate.path.display());
-    println!("  size:    {} bytes", candidate.size);
-    println!("  SHA-256: {}", candidate.sha256);
-    println!(
-        "Imperium copies it to {} and runs only that copy, checked against this hash at every \
-         launch.",
-        ncm_runtime::copy_dir(data_dir, &candidate.sha256).display()
-    );
-    if !confirm_hash()? {
-        bail!("not approved; nothing changed");
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    ncm_runtime::approve(
-        data_dir,
-        &candidate,
-        now,
-        caller,
-        ncm_runtime::probe,
-        |version| {
-            let question = format!(
-                "Its version ({}) does not say whether it was built with `--features cuda`. Was \
-                 it?",
-                version.unwrap_or("no answer to --version")
-            );
-            // Asked before anything is recorded: an answer that cannot be read leaves no
-            // approval behind.
-            confirm(&question, false).map_err(|error| error.to_string())
-        },
-    )
-    .map_err(anyhow::Error::msg)
 }
 
 /// `imperium runtime ncm status`: the approved build, and whether its copy is intact.
@@ -206,30 +208,89 @@ mod tests {
 
     #[test]
     fn relative_paths_are_refused_before_the_hash_prompt() {
-        let data = tempfile::tempdir().unwrap();
-        let error = approve_server(
-            Path::new("ncm-server"),
-            data.path(),
-            &[],
-            Verdict::User,
-            || panic!("a relative path reached the hash prompt"),
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let error = use_server_with(
+            PathBuf::from("ncm-server"),
+            || Ok((paths.clone(), Vec::new(), Verdict::User)),
+            |_| panic!("a relative path reached the hash prompt"),
+            |_, _| panic!("a relative path reached the version probe"),
         )
         .unwrap_err();
         assert!(error.to_string().contains("is not an absolute path"));
-        assert!(!data.path().join("runtimes").exists());
+        assert!(!paths.data_dir().join("runtimes").exists());
+        assert!(!paths.user_config_file().exists());
     }
 
     #[test]
-    fn declining_the_hash_leaves_no_copy_or_approval() {
-        let data = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let program = source.path().join(ncm_runtime::exe_name());
-        std::fs::write(&program, b"test build").unwrap();
-        let error = approve_server(&program, data.path(), &[], Verdict::User, || Ok(false))
-            .unwrap_err();
-        assert_eq!(error.to_string(), "not approved; nothing changed");
-        assert!(!data.path().join("runtimes").exists());
-        assert!(ncm_runtime::approved(data.path()).unwrap().is_none());
+    fn the_hash_prompt_precedes_the_probe_and_settings_write() {
+        use std::cell::Cell;
+
+        use sha2::{Digest, Sha256};
+
+        const BUILD: &[u8] = b"test build";
+        const SETTINGS: &str = "[runtime.ncm]\ndevice = \"cpu\"\n";
+
+        for assent in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths::under(home.path());
+            let config = paths.user_config_file();
+            std::fs::create_dir_all(paths.config_dir()).unwrap();
+            std::fs::write(&config, SETTINGS).unwrap();
+            let program = home.path().join(ncm_runtime::exe_name());
+            std::fs::write(&program, BUILD).unwrap();
+            let hash: String = Sha256::digest(BUILD)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let reviewed = Cell::new(false);
+            let probes = Cell::new(0);
+            let result = use_server_with(
+                program.clone(),
+                || Ok((paths.clone(), Vec::new(), Verdict::User)),
+                |question| {
+                    assert!(question.contains(&format!("SHA-256: {hash}")));
+                    assert_eq!(std::fs::read_to_string(&config).unwrap(), SETTINGS);
+                    assert_eq!(probes.get(), 0);
+                    assert!(!reviewed.replace(true), "asked twice");
+                    Ok(assent)
+                },
+                |copy, cwd| {
+                    assert!(reviewed.get() && assent, "probed before assent");
+                    assert_eq!(std::fs::read_to_string(&config).unwrap(), SETTINGS);
+                    assert_eq!(copy.parent(), Some(cwd));
+                    assert_ne!(copy, program.as_path());
+                    assert_eq!(std::fs::read(copy).unwrap(), BUILD);
+                    probes.set(probes.get() + 1);
+                    ncm_runtime::Probe {
+                        version: Some("ncm-server fixture cpu".into()),
+                        cuda: Some(false),
+                    }
+                },
+            );
+            assert!(reviewed.get());
+            assert_eq!(probes.get(), u8::from(assent));
+            let approval = ncm_runtime::approved(paths.data_dir()).unwrap();
+            if assent {
+                result.unwrap();
+                assert_eq!(approval.unwrap().sha256, hash);
+                let saved = imperium_config::load(&paths, None, std::iter::empty())
+                    .unwrap()
+                    .settings()
+                    .unwrap();
+                assert_eq!(
+                    saved.runtime.ncm.custom_path.as_deref(),
+                    Some(program.as_path())
+                );
+                assert_eq!(saved.runtime.ncm.device, "cpu");
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.to_string(), "not approved; nothing changed");
+                assert!(approval.is_none());
+                assert!(!paths.data_dir().join("runtimes").exists());
+                assert_eq!(std::fs::read_to_string(&config).unwrap(), SETTINGS);
+            }
+        }
     }
 
     #[test]

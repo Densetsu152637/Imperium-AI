@@ -14,7 +14,7 @@ use imperium_local::caller::Verdict;
 use imperium_local::ncm_runtime::{self, approve, copy_dir, exe_name, inspect};
 use imperium_local::process::ProcessLauncher;
 use imperium_local::scan::Format;
-use imperium_local::supervisor::{LaunchSpec, Launcher};
+use imperium_local::supervisor::{LaunchSpec, Launcher, Server};
 use serde_json::Value;
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -22,14 +22,16 @@ const DEADLINE: Duration = Duration::from_secs(20);
 #[tokio::test]
 #[ignore = "requires the standalone ncm-server fixture built by NCM fixture CI"]
 async fn an_approved_cpu_fixture_runs_one_chat_from_the_verified_copy() {
-    let fixture = std::env::var_os("IMPERIUM_TEST_NCM_FIXTURE").expect("fixture path from CI");
+    let fixture = PathBuf::from(
+        std::env::var_os("IMPERIUM_TEST_NCM_FIXTURE").expect("fixture path from CI"),
+    );
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     fs::create_dir(&data).unwrap();
     let builds = root.path().join("source");
     fs::create_dir(&builds).unwrap();
     let source = builds.join(exe_name());
-    fs::copy(fixture, &source).unwrap();
+    fs::copy(&fixture, &source).unwrap();
     let logs = root.path().join("logs");
     let launcher = ProcessLauncher::new(PathBuf::new(), PathBuf::new(), logs.clone())
         .with_ncm_data_dir(data.clone());
@@ -41,10 +43,13 @@ async fn an_approved_cpu_fixture_runs_one_chat_from_the_verified_copy() {
         "inspection made an approval"
     );
     let no_approval = launch_error(&launcher, &spec).await;
-    assert!(no_approval.contains(ncm_runtime::HOW_TO_INSTALL), "{no_approval}");
+    assert!(
+        no_approval.contains(ncm_runtime::HOW_TO_INSTALL),
+        "{no_approval}"
+    );
     assert!(!logs.exists(), "an unapproved server reached process setup");
-    #[cfg(windows)]
-    windows_controls(&source, root.path()).await;
+    #[cfg(any(windows, target_os = "linux"))]
+    library_controls(&source, root.path(), &fixture).await;
 
     let approval = approve(
         &data,
@@ -117,15 +122,32 @@ fn launch_spec(root: &Path) -> LaunchSpec {
 }
 
 async fn launch_error(launcher: &ProcessLauncher, spec: &LaunchSpec) -> String {
-    tokio::time::timeout(DEADLINE, launcher.launch(spec))
+    match tokio::time::timeout(DEADLINE, launcher.launch(spec))
         .await
         .expect("launch returned")
-        .err()
-        .expect("launch was refused")
-        .message
+    {
+        Err(error) => error.message,
+        Ok(server) => {
+            stop_fixture(server.as_ref()).await;
+            panic!("launch should have been refused");
+        }
+    }
+}
+
+async fn stop_fixture(server: &dyn Server) {
+    tokio::time::timeout(DEADLINE, server.stop())
+        .await
+        .expect("fixture stopped");
 }
 
 async fn assert_live_server(launcher: &ProcessLauncher, spec: &LaunchSpec, copy: &Path) {
+    #[cfg(windows)]
+    let replacement = {
+        let path = spec.model_path.with_file_name("replacement.exe");
+        fs::write(&path, b"replacement").unwrap();
+        path
+    };
+
     let server = tokio::time::timeout(DEADLINE, launcher.launch(spec))
         .await
         .expect("fixture reached readiness")
@@ -134,23 +156,18 @@ async fn assert_live_server(launcher: &ProcessLauncher, spec: &LaunchSpec, copy:
 
     #[cfg(windows)]
     let blocked = {
-        let replacement = spec.model_path.with_file_name("replacement.exe");
-        fs::write(&replacement, b"replacement").unwrap();
         let overwrite = fs::OpenOptions::new().write(true).open(copy).is_err();
         let replace = fs::rename(&replacement, copy).is_err();
         let delete = fs::remove_file(copy).is_err();
-        (replacement, (overwrite, replace, delete))
+        (overwrite, replace, delete)
     };
 
-    tokio::time::timeout(DEADLINE, server.stop())
-        .await
-        .expect("fixture stopped");
+    stop_fixture(server.as_ref()).await;
     drop(server);
     #[cfg(windows)]
     {
-        let (replacement, refused) = blocked;
         assert_eq!(
-            refused,
+            blocked,
             (true, true, true),
             "the running copy could be changed"
         );
@@ -204,7 +221,7 @@ async fn observe(base: &str) -> Result<(String, Value), Box<dyn Error>> {
 }
 
 #[cfg(windows)]
-async fn windows_controls(source: &Path, root: &Path) {
+fn windows_link_check(source: &Path, root: &Path) {
     let link = root.join("server-link.exe");
     match std::os::windows::fs::symlink_file(source, &link) {
         Ok(()) => {
@@ -216,24 +233,51 @@ async fn windows_controls(source: &Path, root: &Path) {
         }
         Err(error) => panic!("creating Windows file symlink: {error}"),
     }
+}
 
-    let system_root = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"));
-    let resources = system_root.join("System32").join("version.dll");
-    let sentinel = source.with_file_name(contract::SENTINEL_DLL);
-    fs::copy(resources, &sentinel).unwrap();
+#[cfg(any(windows, target_os = "linux"))]
+async fn library_controls(source: &Path, root: &Path, fixture: &Path) {
+    #[cfg(windows)]
+    windows_link_check(source, root);
+
+    let library = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"))
+            .join("System32")
+            .join("version.dll")
+    } else {
+        fixture.with_file_name(contract::SENTINEL_LIBRARY)
+    };
+    assert_eq!(library_lookup(source, root).await, "none");
+    fs::copy(library, source.with_file_name(contract::SENTINEL_LIBRARY)).unwrap();
+    assert_eq!(
+        library_lookup(source, root).await,
+        contract::SENTINEL_LIBRARY
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn library_lookup(source: &Path, cwd: &Path) -> String {
     let mut control = tokio::process::Command::new(source);
     control
         .arg("--sentinel-control")
-        .current_dir(root)
-        .env("PATH", system_root.join("System32"))
+        .current_dir(cwd)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .env("LC_ALL", "C")
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        let system_root = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"));
+        control.env("PATH", system_root.join("System32"));
+    }
     let output = tokio::time::timeout(DEADLINE, control.output())
         .await
-        .expect("Windows loader control returned")
+        .expect("loader control returned")
         .unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        contract::SENTINEL_DLL
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }

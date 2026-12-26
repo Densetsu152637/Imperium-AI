@@ -4,4 +4,6 @@ pub(super) const MODEL_CONTENTS: &[u8] = b"synthetic NCM fixture";
 pub(super) const CHAT_REQUEST: &str =
     r#"{"model":"fixture","messages":[{"role":"user","content":"Ping"}],"max_tokens":4}"#;
 #[cfg(windows)]
-pub(super) const SENTINEL_DLL: &str = "imperium-ncm-fixture-resource.dll";
+pub(super) const SENTINEL_LIBRARY: &str = "imperium-ncm-fixture-resource.dll";
+#[cfg(target_os = "linux")]
+pub(super) const SENTINEL_LIBRARY: &str = "libimperium_ncm_fixture_resource.so";

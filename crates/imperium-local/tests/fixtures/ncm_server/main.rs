@@ -1,7 +1,6 @@
 //! Standalone CPU test executable. It recognizes only the fixture input and serves loopback HTTP.
 
 mod contract;
-#[cfg(windows)]
 mod sentinel;
 
 use std::collections::HashMap;
@@ -23,23 +22,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{VERSION}");
         return Ok(());
     }
-    #[cfg(windows)]
     if args == ["--sentinel-control"] {
         println!("{}", sentinel::detected_library()?);
         return Ok(());
     }
 
     let port = fixture_port(&args)?;
-    let loaded_library = {
-        #[cfg(windows)]
-        {
-            sentinel::detected_library()?
-        }
-        #[cfg(not(windows))]
-        {
-            "none".to_string()
-        }
-    };
+    let loaded_library = sentinel::detected_library()?;
     let health = format!(
         "{}\n{}\n{loaded_library}",
         std::env::current_exe()?.display(),
