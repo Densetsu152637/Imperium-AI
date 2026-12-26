@@ -508,8 +508,9 @@ profile name and opens a fresh authenticated connection after restart or Retry.
 The native connection holds the bearer and relays RPC and notifications to its window through
 an opaque handle. The **Server** badge comes from the authenticated daemon handshake. A server
 offers session archiving and turning existing auto-merge off. The desktop omits permanent session
-erasure, browser takeover, auto-merge enable and method selection, plugin and skill approval,
-mod trust, connector sign-in, and the container isolation tier.
+erasure, moves between projects, browser takeover, auto-merge enable and method selection,
+plugin and skill approval, mod trust, connector sign-in, and the container isolation tier.
+Branch merge previews and confirmations go to the selected server.
 
 In the server package, an agent command in the default isolation tier cannot read
 `/run/secrets`, the daemon's data folder, `/run/imperium/endpoint.json` or the credential files

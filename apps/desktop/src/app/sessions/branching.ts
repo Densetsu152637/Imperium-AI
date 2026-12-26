@@ -97,12 +97,7 @@ export const openMerge = (ctx: SessionCtx) => (branch: string) => {
   if (!client || !isAttachedDaemon(client)) return;
   const pending = { client, branch, result: null, error: null, busy: true };
   ctx.setMerging(pending);
-  const params: SessionMergeParams = { session_id: branch, dry_run: true, archive_branch: false };
-  // A branch of a session that reaches further is merged on the app's own connection (the daemon answers only the user's own process there).
-  turnCaller(ctx, branch, client)
-    .call<SessionMergeResult>("session.merge", params)
-    .then((result) => finishMerge(ctx, pending, { result }))
-    .catch((error: unknown) => finishMerge(ctx, pending, { error: errorMessage(error) }));
+  requestMerge(ctx, pending, true, false);
 };
 
 /** Merges the branch the dialog shows, after the user confirmed the dry run. */
@@ -111,12 +106,19 @@ export const runMerge = (ctx: SessionCtx) => (archiveBranch: boolean) => {
   if (!client || open?.client !== client || !open.result || open.busy || !isAttachedDaemon(client)) return;
   const pending = { ...open, busy: true, error: null };
   ctx.setMerging(pending);
-  const params: SessionMergeParams = { session_id: open.branch, dry_run: false, archive_branch: archiveBranch };
-  turnCaller(ctx, open.branch, client)
+  requestMerge(ctx, pending, false, archiveBranch);
+};
+
+function requestMerge(ctx: SessionCtx, pending: NonNullable<SessionCtx["merging"]>, dryRun: boolean, archiveBranch: boolean): void {
+  const { branch, client } = pending;
+  const params: SessionMergeParams = { session_id: branch, dry_run: dryRun, archive_branch: archiveBranch };
+  // The server authorizes both the branch and source on the selected connection.
+  const caller = client.daemon?.server === true ? client : turnCaller(ctx, branch, client);
+  void caller
     .call<SessionMergeResult>("session.merge", params)
     .then((result) => finishMerge(ctx, pending, { result }))
     .catch((error: unknown) => finishMerge(ctx, pending, { error: errorMessage(error) }));
-};
+}
 
 function finishMerge(ctx: SessionCtx, pending: NonNullable<SessionCtx["merging"]>, reply: { result: SessionMergeResult } | { error: string }) {
   if (!isAttachedDaemon(pending.client)) return;

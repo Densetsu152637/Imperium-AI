@@ -17,7 +17,8 @@ async function openServers(page: Page) {
   return settings;
 }
 
-test("an authenticated server hides permanent deletion while archive and the local switch remain available", async ({ page, native, daemon }) => {
+test("an authenticated server hides session Delete and both Move actions until the local daemon is selected", async ({ page, native, daemon }) => {
+  daemon.environments = [fakeEnvironment("env-demo", "demo", "/work/demo"), fakeEnvironment("env-tools", "tools", "/work/tools")];
   await pretendServer(native, daemon);
   native.on("remote_profiles", () => ({ ssh: false, profiles: [profile] }));
 
@@ -34,18 +35,32 @@ test("an authenticated server hides permanent deletion while archive and the loc
   await expect(settings.getByRole("textbox", { name: /token|credential/i })).toHaveCount(0);
 
   await settings.getByRole("button", { name: "Close settings" }).click();
-  const sessionMenu = panel(page, "Projects").getByRole("button", { name: "More for Fix the parser" });
+  const projects = panel(page, "Projects");
+  const sessionRow = projects.getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Fix the parser/ }).first();
+  const sessionMenu = projects.getByRole("button", { name: "More for Fix the parser" });
+  const toolsMenu = projects.getByRole("button", { name: "More for tools", exact: true });
+  await sessionRow.click();
   await sessionMenu.click();
   await expect(page.getByRole("menuitem", { name: "Delete…" })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Move to project…" })).toHaveCount(0);
   await expect(page.getByRole("menuitem", { name: "Archive", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await toolsMenu.click();
+  await expect(page.getByRole("menuitem", { name: "Edit", exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Move the open session here…" })).toHaveCount(0);
   await page.keyboard.press("Escape");
 
   const returning = await openServers(page);
   await returning.getByRole("button", { name: "Use local daemon" }).click();
   await expect(badge).toHaveCount(0);
   await returning.getByRole("button", { name: "Close settings" }).click();
+  await sessionRow.click();
   await sessionMenu.click();
   await expect(page.getByRole("menuitem", { name: "Delete…" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Move to project…" })).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await toolsMenu.click();
+  await expect(page.getByRole("menuitem", { name: "Move the open session here…" })).toBeEnabled();
   expect(native.calls.filter(({ command }) => command === "remote_close").map(({ args }) => args.handle)).toContain(opened?.args.handle);
 });
 
@@ -155,7 +170,7 @@ test("server Allow, Deny and questions use the relay and wait for acknowledgemen
   ]);
 });
 
-test("a late merge preview from the local daemon cannot replace the server's preview for the same branch", async ({ page, daemon, native }) => {
+test("a widened server branch previews and merges over its relay despite a late local reply for the same branch", async ({ page, daemon, native }) => {
   const localBranch = {
     ...fakeSession("s1", "Local branch"),
     reaches_further: true,
@@ -171,8 +186,14 @@ test("a late merge preview from the local daemon cannot replace the server's pre
   daemon.on("session.merge", () => localPreview.promise);
   await pretendServer(native, daemon);
   native.on("remote_call", async ({ method, params }) => {
-    if (method === "session.list") return { sessions: [{ ...localBranch, reaches_further: false, title: "Server branch" }, source] };
-    if (method === "session.merge") return { merged: false, archived: false, repos: [], nothing_to_merge: "server preview" };
+    if (method === "session.list") return { sessions: [{ ...localBranch, title: "Server branch" }, source] };
+    if (method === "session.merge") {
+      const { dry_run, archive_branch } = params as { dry_run: boolean; archive_branch: boolean };
+      return {
+        merged: !dry_run, archived: archive_branch,
+        repos: [{ repo: "/work/demo", changed: ["server-preview.txt"], conflicts: [], skipped_secrets: [], skipped_submodules: [] }],
+      } satisfies SessionMergeResult;
+    }
     const reply = await daemon.dispatch(String(method), params);
     if ("error" in reply) throw new Error(reply.error.message);
     return reply.result;
@@ -188,12 +209,23 @@ test("a late merge preview from the local daemon cannot replace the server's pre
   await expect(merge).toHaveCount(0);
   await panel(page, "Projects").getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Server branch/ }).first().click();
   await page.getByRole("button", { name: "Merge into source…" }).click();
-  await expect(merge.getByText("Nothing to merge: server preview")).toBeVisible();
+  await expect(merge.getByText("Changed: server-preview.txt")).toBeVisible();
 
   localPreview.resolve({ merged: false, archived: false, repos: [], nothing_to_merge: "stale local preview" });
   await flushFrame(page);
-  await expect(merge.getByText("Nothing to merge: server preview")).toBeVisible();
+  await expect(merge.getByText("Changed: server-preview.txt")).toBeVisible();
   await expect(merge.getByText("Nothing to merge: stale local preview")).toHaveCount(0);
+  await merge.getByRole("checkbox", { name: "Archive the branch after merging" }).check();
+  await merge.getByRole("button", { name: "Merge", exact: true }).click();
+  await expect(merge.getByText(/Merged 1 file into the source/)).toBeVisible();
+
+  const relayCalls = native.calls.filter(({ command, args }) => command === "remote_call" && args.method === "session.merge");
+  expect(relayCalls.map(({ args }) => args.params)).toEqual([
+    { session_id: "s1", dry_run: true, archive_branch: false },
+    { session_id: "s1", dry_run: false, archive_branch: true },
+  ]);
+  expect(relayCalls[0]?.args.handle).toBe(relayCalls[1]?.args.handle);
+  expect(daemon.called("session.merge")).toEqual([{ session_id: "s1", dry_run: true, archive_branch: false }]);
 });
 
 test("a pending move completion cannot move the new server's copy of the session", async ({ page, daemon, native }) => {
