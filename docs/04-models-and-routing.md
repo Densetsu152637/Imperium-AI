@@ -1621,13 +1621,14 @@ baseline `princeps-tok-250m`. Ratio profiles use the same NCM adapter.
   a short gap between verification and execution. The working directory is the copy's
   directory. Shared-library lookup follows the platform loader and the allowed environment.
   The adapter passes `--model <file> --tokenizer <dir>/tokenizer.json --host 127.0.0.1
-  --ctx-size <context> --parallel 1 --n-gpu-layers <0|999> --device <cpu|cuda> --alias <id>`,
-  then `runtime.ncm.extra_args`, then the port. The settings reject `--host` and `--port`
-  in extra arguments, including abbreviations and `=` forms. The launcher also drops them
-  from the extra arguments it receives. The child inherits only `PATH`, `TEMP`, `TMP`,
-  `HOME`, `LANG`, `CUDA_PATH` and `CUDA_VISIBLE_DEVICES`, plus `SYSTEMROOT`, `WINDIR`
-  and `USERPROFILE` on Windows and `TMPDIR`, `LD_LIBRARY_PATH`, `CUDA_HOME` and
-  `CUDA_ROOT` on Unix. A successful `/health` response marks the server ready.
+  --ctx-size <pool-tokens> --parallel 1 --n-gpu-layers <0|999> --device <cpu|cuda> --alias <id>`.
+  It appends `runtime.ncm.extra_args` followed by any per-model extra arguments, then the
+  launcher appends the chosen port. Settings validation rejects `--host` and `--port`
+  in `runtime.ncm.extra_args`, including abbreviations and `=` forms. The adapter also
+  strips those options from the combined extra arguments. The child inherits only
+  `PATH`, `TEMP`, `TMP`, `HOME`, `LANG`, `CUDA_PATH` and `CUDA_VISIBLE_DEVICES`, plus
+  `SYSTEMROOT`, `WINDIR` and `USERPROFILE` on Windows and `TMPDIR`, `LD_LIBRARY_PATH`,
+  `CUDA_HOME` and `CUDA_ROOT` on Unix. A successful `/health` response marks the server ready.
   The log is `<data>/logs/ncm-<id>.log`.
 - **A server that stops serving.** Imperium polls `/health` every 2 s after startup, with a
   2 s timeout. A 503 or three consecutive timeouts while the server still accepts connections
@@ -1636,17 +1637,20 @@ baseline `princeps-tok-250m`. Ratio profiles use the same NCM adapter.
   timeout count. The process check handles refused connections.
 - **Memory and slots.** The adapter places the model entirely on one device.
   `runtime.ncm.device = "auto"` uses the GPU if the approved build was recorded with CUDA
-  and the model fits. Otherwise it uses the CPU. Set `cuda` or `cpu` to require a device.
-  A CUDA launch with a build approved as CPU-only is refused. The CPU lane also accepts
-  `ncm:` rows. The planner budgets twice the size of a dense file or the size of a
-  quantised file (`ncm_quant`), plus an f32 cache estimate and runtime overhead.
-  Imperium starts the server with one slot and gives it the whole configured context
-  (`runtime.ncm.context`, 32768 by default). Calls waiting for that slot queue in Imperium,
-  regardless of profile. Every lease carries a `max_tokens` cap.
+  and the model fits. Otherwise it uses the CPU. Set `runtime.ncm.device = "cpu"` to
+  require CPU execution or `"cuda"` to require the GPU. A CUDA launch with a build
+  approved as CPU-only is refused. The catalog CPU lane (`placement = "cpu"`) applies
+  to local `llamacpp:` rows. The planner budgets twice the size of a dense file or the
+  size of a quantised file (`ncm_quant`), plus an f32 cache estimate and runtime overhead.
+  Imperium plans one slot and passes the effective token pool as `--ctx-size`.
+  `runtime.ncm.context` defaults to 32768. Sizing accounts for per-model settings, the
+  model's context limit and how much fits in memory. Calls waiting for the slot queue in
+  Imperium, regardless of profile. Every lease carries a `max_tokens` cap.
 - **Requests.** The agent chat client omits `tool_choice`, `stop` and `response_format`
-  from its chat requests. When relaying an OpenAI-compatible request to an `ncm:` model,
-  Imperium preserves `tool_choice` values of `none` and `auto`, changes other supplied
-  values to `auto`, and drops `stop` and `response_format`. The chat client reads streamed
+  from its chat requests. The OpenAI-compatible relay drops null fields and removes
+  `tool_choice` when `tools` is explicitly an empty array. After this filtering, the
+  NCM adapter preserves `none` and `auto` for `tool_choice`, maps other remaining choices
+  to `auto`, and drops `stop` and `response_format`. The chat client reads streamed
   `reasoning_content` as reasoning when the server returns it. These are adapter rules.
   The options supported by a particular server build depend on its version.
 - **Validation.** The [NCM CPU fixture](11-ci-cd.md#ncm-cpu-fixture) is designed to exercise
