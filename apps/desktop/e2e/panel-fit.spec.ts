@@ -188,6 +188,28 @@ test("keyboard focus brings Preview into view in the overflowing rail", async ({
   await expect(show).toBeInViewport({ ratio: 1 });
 });
 
+test("focused Preview corrects its rail without scrolling the inner body or workspace", async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 700 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  await expect(address).not.toBeInViewport({ ratio: 1 });
+  const positions = () => preview.evaluate((element) => ({
+    body: element.querySelector(".panel-body")!.scrollTop,
+    rail: element.closest(".rail")!.scrollTop,
+    workspace: element.closest(".workspace")!.scrollTop,
+  }));
+  const before = await positions();
+  await address.evaluate((element) => (element as HTMLInputElement).focus({ preventScroll: true }));
+  await expect(address).toBeFocused();
+  await expect(address).toBeInViewport({ ratio: 1 });
+  await expect(preview.getByRole("button", { name: "Show", exact: true })).toBeInViewport({ ratio: 1 });
+  const after = await positions();
+  expect(after.rail).toBeGreaterThan(before.rail);
+  expect(after.body).toBe(before.body);
+  expect(after.workspace).toBe(before.workspace);
+});
+
 test("Tab from Preview options exposes the whole entry row", async ({ page }) => {
   await page.setViewportSize({ width: 860, height: 700 });
   await openApp(page);
@@ -360,7 +382,25 @@ test("Preview wraps a long invalid address in its alert", async ({ page }) => {
     return lines.length > 1 && lines.every((line) => line.left >= bounds.left - 1 && line.right <= bounds.right + 1);
   })).toBe(true);
   const text = alert.getByRole("group", { name: "Preview error text" });
-  await text.focus();
+  const transition = await text.evaluate(async (element) => {
+    const rail = element.closest<HTMLElement>(".rail")!;
+    const body = element.closest<HTMLElement>(".panel-body")!;
+    const toolbar = body.querySelector(".preview-bar")!;
+    const show = toolbar.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    const railBottom = rail.getBoundingClientRect().top + rail.clientTop + rail.clientHeight;
+    rail.scrollBy({ top: toolbar.getBoundingClientRect().bottom - railBottom - 8, behavior: "instant" });
+    const clipped = toolbar.getBoundingClientRect().bottom - railBottom;
+    const before = { body: body.scrollTop, rail: rail.scrollTop };
+    show.focus({ preventScroll: true });
+    (element as HTMLElement).focus({ preventScroll: true });
+    // Both focus events occur within one task. Observe after the pending toolbar callback.
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+    return { clipped, before, after: { body: body.scrollTop, rail: rail.scrollTop } };
+  });
+  expect(transition.clipped).toBeGreaterThan(0);
+  expect(transition.after).toEqual(transition.before);
+  await expect(text).toBeFocused();
+  await text.scrollIntoViewIfNeeded();
   await text.press("End");
   await expect.poll(() => text.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });

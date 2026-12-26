@@ -4,7 +4,7 @@
 // dev server reloads the page itself when files change, and Reload fetches it again.
 
 import { RotateCw } from "lucide-react";
-import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
+import { type FocusEvent, type FormEvent, useLayoutEffect, useRef, useState } from "react";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
@@ -39,14 +39,24 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
   }, [error]);
   useLayoutEffect(() => () => cancelAnimationFrame(focusFrame.current), []);
 
-  const revealFocusedEntry = () => {
+  const revealFocusedEntry = ({ currentTarget: toolbar, target }: FocusEvent<HTMLFormElement>) => {
     cancelAnimationFrame(focusFrame.current);
-    // The browser can scroll the input into a nested rail as part of focusing it. After that
-    // movement, expose the whole row, including the adjacent Show button.
+    // Let native focus position the inner body, then correct only the owning rail if it still
+    // clips the toolbar. A validation message can take focus before this frame.
     focusFrame.current = requestAnimationFrame(() => {
       const group = entry.current;
-      if (group?.contains(document.activeElement) && group.closest(".split-column.rail")) {
-        group.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      const rail = toolbar.closest<HTMLElement>(".split-column.rail");
+      if (!group || !rail || !toolbar.isConnected || document.activeElement !== target) return;
+
+      const top = rail.getBoundingClientRect().top + rail.clientTop;
+      const bottom = top + rail.clientHeight;
+      const row = toolbar.getBoundingClientRect();
+      const clearance = Number.parseFloat(getComputedStyle(group).scrollMarginBlockStart) || 0;
+      const margin = Math.min(clearance, Math.max(0, (rail.clientHeight - row.height) / 2));
+      if (row.top < top) {
+        rail.scrollBy({ top: Math.floor(row.top - top - margin), behavior: "instant" });
+      } else if (row.bottom > bottom) {
+        rail.scrollBy({ top: Math.ceil(row.bottom - bottom + margin), behavior: "instant" });
       }
     });
   };
