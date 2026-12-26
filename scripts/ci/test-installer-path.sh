@@ -4,6 +4,34 @@
 # throwaway container. macOS has no install step to test yet.
 set -euo pipefail
 
+install_fedora_package() {
+  local operation="$1"
+  local -r max_attempts=3
+  local attempt output status
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    if output="$(LC_ALL=C dnf "$operation" -y -q --setopt=install_weak_deps=False /pkg.rpm 2>&1)"; then
+      printf '%s\n' "$output"
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$output" >&2
+
+    # DNF5 uses the same exit status for download and transaction failures.
+    if ! grep -Fxq -e 'Failed to download packages' -e 'Transaction failed: Failed to download packages' <<<"$output"; then
+      printf '::error::Fedora RPM %s failed outside package downloads (exit %s).\n' "$operation" "$status" >&2
+      return "$status"
+    fi
+    if ((attempt == max_attempts)); then
+      printf '::error::Fedora RPM %s: package download failed after %s attempts.\n' "$operation" "$max_attempts" >&2
+      return "$status"
+    fi
+    printf '::warning::Fedora RPM %s: package download failed on attempt %s/%s, retrying.\n' \
+      "$operation" "$attempt" "$max_attempts" >&2
+    sleep "$attempt"
+  done
+}
+
 package="$(realpath "${1:?usage: test-installer-path.sh <package.deb | package.rpm>}")"
 case "$package" in
   *.deb)
@@ -16,8 +44,8 @@ case "$package" in
   *.rpm)
     image=fedora:latest
     target=/pkg.rpm
-    install='dnf install -y -q /pkg.rpm'
-    reinstall='dnf reinstall -y -q /pkg.rpm'
+    install='install_fedora_package install'
+    reinstall='install_fedora_package reinstall'
     remove='dnf remove -y -q "$(rpm -qp --qf "%{NAME}" /pkg.rpm)"'
     ;;
   *)
@@ -28,6 +56,7 @@ esac
 
 docker run --rm -i -v "$package:$target:ro" "$image" bash -s <<CONTAINER
 set -euo pipefail
+$(declare -f install_fedora_package)
 new_shell() { env -i HOME=/root IMPERIUM_HOME=/tmp/imperium-home bash -lc "\$1"; }
 startup_files() {
   find /etc/profile /etc/profile.d /etc/environment /etc/bash.bashrc /etc/bashrc \\

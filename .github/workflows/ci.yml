@@ -65,6 +65,7 @@ jobs:
           bash scripts/ci/test-gate-any-os.sh
           bash scripts/ci/test-stable-markers.sh
           bash scripts/ci/test-check-nsis-hooks.sh
+          bash scripts/ci/test-fedora-installer-retry.sh
           bash scripts/ci/test-failed-jobs.sh
           bash scripts/ci/test-build-matrix.sh
           bash scripts/ci/test-check-protocol.sh
