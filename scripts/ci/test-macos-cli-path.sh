@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the CLI setup journey on macOS. Pass a built .app to test its real CLI and daemon path.
+# Run the CLI setup journey on macOS. The hosted Bundle check passes the unsigned DMG.
 set -euo pipefail
 
 fail() {
@@ -56,8 +56,60 @@ approve() {
   printf 'y\n' | clean_env /usr/bin/perl "$helper" "$@"
 }
 
+detach_fixture_image() {
+  [[ -n "$mount_point" && -d "$mount_point" ]] || return 0
+  local current_device
+  current_device=$(stat -f '%d' "$mount_point") || return 1
+  [[ $current_device != "$fixture_device" ]] || return 0
+  /usr/bin/hdiutil detach "$mount_point" || /usr/bin/hdiutil detach -force "$mount_point"
+}
+
+cleanup() {
+  local status="$1"
+  trap - EXIT
+  if ! detach_fixture_image; then
+    fail "Could not detach the test image at $mount_point"
+  fi
+  rm -rf -- "$fixture"
+  exit "$status"
+}
+
+copy_app_from_image() {
+  local image="$1"
+  local output
+  fixture_device=$(stat -f '%d' "$fixture")
+  mount_point="$fixture/Installer image"
+  mkdir "$mount_point"
+  /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_point" "$image"
+
+  local mounted_app="$mount_point/Imperium.app"
+  local mounted_helper="$mounted_app/Contents/Resources/cli/cli-path.pl"
+  printf '%s\n' '# existing login profile' > "$profile"
+  cp -p "$profile" "$fixture/before-mounted-setup"
+  if output=$(printf 'y\n' | clean_env /usr/bin/perl "$mounted_helper" install "$profile" 2>&1); then
+    fail 'Install CLI accepted an app on its mounted disk image'
+  fi
+  [[ $output == *'Copy Imperium.app from the disk image to its installed location first.'* ]] \
+    || fail "Unexpected mounted-image refusal: $output"
+  cmp "$fixture/before-mounted-setup" "$profile"
+  printf '%s\n' 'The mounted DMG refused CLI setup and preserved the temporary profile.'
+
+  /usr/bin/ditto "$mounted_app" "$app"
+  detach_fixture_image
+}
+
+if [[ $# -ne 0 ]]; then
+  [[ $# -eq 1 && -f "$1" && $1 == *.dmg ]] || fail 'Expected exactly one built macOS DMG'
+  [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] \
+    || fail 'The mounted DMG check requires a GitHub-hosted runner'
+fi
+
 fixture=$(mktemp -d)
-trap 'rm -rf -- "$fixture"' EXIT
+mount_point=
+fixture_device=
+trap 'cleanup "$?"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 fixture=$(cd "$fixture" && pwd -P)
 test_home="$fixture/CLI user"
 test_zdotdir="$test_home/custom ZDOTDIR"
@@ -70,7 +122,7 @@ profile="$test_zdotdir/.zlogin"
 mkdir -p "$test_zdotdir" "$test_home/prior bin" "$test_home/Library" "$(dirname "$app")"
 
 if [[ $# -eq 1 ]]; then
-  /usr/bin/ditto "$1" "$app"
+  copy_app_from_image "$1"
 else
   make_fixture_app "$app" 0.0.1
 fi
