@@ -3036,18 +3036,22 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": key, "value": value}),
             ));
-            (home, paths, handled)
+            (home, paths, connection, handled)
         };
         // The daemon is some other process: the peer is a person's own, and the change is made.
         let other = crate::peer::testing::some_other_daemon();
-        let (_home, paths, handled) = call(other.pid, "runtime.llamacpp.backend", json!("cpu"));
+        let (home, paths, user, handled) =
+            call(other.pid, "runtime.llamacpp.backend", json!("cpu"));
         let response = handled.deferred.expect("a deferred reply").await;
         match response.outcome {
             Outcome::Result(result) => assert_eq!(result["entry"]["value"], "cpu"),
             other => panic!("expected the change to be made, got {other:?}"),
         }
         let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
-        assert!(text.contains("backend = \"cpu\""), "{text}");
+        assert!(text.contains("backend = \"cpu\""));
+        let fixture = home.path().join("ncm-fixture");
+        std::fs::write(&fixture, b"synthetic fixture").unwrap();
+        refused_ncm_edits_leave_the_original_file_untouched(user, &fixture).await;
         // This process is the daemon: the same peer is its child, an agent's shell, and is refused.
         for (key, value) in [
             ("runtime.llamacpp.backend", json!("cpu")),
@@ -3056,7 +3060,7 @@ mod tests {
             ("runtime.ncm.custom_path", json!("/opt/ncm-server")),
             ("runtime.ncm.custom_path", Value::Null),
         ] {
-            let (_home, paths, handled) = call(std::process::id(), key, value);
+            let (_home, paths, _connection, handled) = call(std::process::id(), key, value);
             let handled = settle(handled).await;
             assert_eq!(
                 error_code(&handled),
@@ -3067,6 +3071,71 @@ mod tests {
         }
         let _ = person.kill();
         let _ = person.wait();
+    }
+
+    async fn refused_ncm_edits_leave_the_original_file_untouched(
+        mut user: Connection,
+        source: &std::path::Path,
+    ) {
+        let state = Arc::clone(&user.state);
+        let config = state.paths().user_config_file();
+        let mut callers = [
+            (
+                "local agent",
+                Connection::new(Arc::clone(&state)).with_peer(user.peer),
+            ),
+            ("mod frame", Connection::new(Arc::clone(&state))),
+            (
+                "scoped phone",
+                Connection::restricted(state, vec![Handshake::NAME, ConfigSet::NAME]),
+            ),
+        ];
+        let handshake = request(1, Handshake::NAME, handshake_params(PROTOCOL_VERSION.major));
+        for (name, caller) in &mut callers {
+            assert_eq!(error_code(&caller.handle_text(&handshake)), None, "{name}");
+        }
+
+        let edit = |value| {
+            request(
+                2,
+                ConfigSet::NAME,
+                json!({"key": "runtime.ncm.custom_path", "value": value}),
+            )
+        };
+        for seeded in [false, true] {
+            if seeded {
+                let value = json!(source);
+                let saved = settle(user.handle_text(&edit(value.clone()))).await;
+                assert_eq!(result_of(&saved)["entry"]["value"], value);
+            }
+            let original = std::fs::read(&config).unwrap();
+            let configured = imperium_config::load(user.state.paths(), None, std::iter::empty())
+                .unwrap()
+                .settings()
+                .unwrap()
+                .runtime
+                .ncm
+                .custom_path;
+            assert!(
+                configured.as_deref() == seeded.then_some(source),
+                "synthetic settings did not match the seed state"
+            );
+
+            for (name, caller) in &mut callers {
+                for value in [json!(source.with_file_name("other-fixture")), Value::Null] {
+                    let denied = settle(caller.handle_text(&edit(value))).await;
+                    assert_eq!(
+                        error_code(&denied),
+                        Some(codes::USER_ONLY_SETTING),
+                        "{name}"
+                    );
+                    assert!(
+                        std::fs::read(&config).is_ok_and(|current| current == original),
+                        "{name} changed the synthetic configuration"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

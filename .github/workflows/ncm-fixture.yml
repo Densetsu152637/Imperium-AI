@@ -64,4 +64,4 @@ jobs:
           LANG: C
           LD_LIBRARY_PATH: ''
           LD_PRELOAD: ''
-        run: cargo test --locked -p imperium-local --test ncm_fixture -- --ignored
+        run: cargo test --locked -p imperium-local --test ncm_fixture -- --ignored --nocapture
