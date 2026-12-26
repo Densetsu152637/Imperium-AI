@@ -1,5 +1,5 @@
 // A native-command stand-in exercises the actual desktop renderer without real servers or credentials.
-import type { AgentEvent, HandshakeResult, SessionMergeResult, SessionMoveResult } from "@imperium/protocol";
+import type { AgentEvent, HandshakeResult, SessionMergeResult, SessionMoveResult, SessionSummary } from "@imperium/protocol";
 import type { Page } from "@playwright/test";
 import { expect, test, type NativeCommands } from "./fixtures.ts";
 import { fakeEnvironment, fakeSession, type FakeDaemon } from "./fake-daemon.ts";
@@ -171,13 +171,15 @@ test("server Allow, Deny and questions use the relay and wait for acknowledgemen
 });
 
 test("a widened server branch previews and merges over its relay despite a late local reply for the same branch", async ({ page, daemon, native }) => {
-  const localBranch = {
+  const localBranch: SessionSummary = {
     ...fakeSession("s1", "Local branch"),
     reaches_further: true,
     branched_from: { session_id: "s0", at: 0 },
     worktrees: [{
-      path: "/work/demo-branch", repo: "/work/demo", ahead: 1, behind: 0,
-      dirty: false, main: false, bytes: 1, bytes_capped: false, owner: { kind: "session" as const, session_id: "s1" },
+      folder: "/work/demo",
+      path: "/work/demo-branch",
+      branch: "imperium/demo-branch",
+      repo: "/work/demo",
     }],
   };
   const source = fakeSession("s0", "Source");
