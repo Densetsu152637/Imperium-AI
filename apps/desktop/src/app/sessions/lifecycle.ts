@@ -7,7 +7,7 @@ import type { SessionCreateParams, SessionCreateResult, SessionSendParams, Sessi
 import { DEFAULT_RESUME_POLICY, newSession } from "@imperium/client";
 import { viewTransition } from "@imperium/ui";
 
-import { callAsUser, userCaller, widensRules, withAttachedDaemon } from "../../daemon/userCall";
+import { callAsUser, isAttachedDaemon, userCaller, widensRules, withAttachedDaemon } from "../../daemon/userCall";
 import { createWithProfile } from "../../sessions/createWithProfile";
 import { NATIVE, pinnedHarness, profileLabel } from "../../sessions/profiles";
 import { environmentById } from "../../environments/byId";
@@ -117,8 +117,10 @@ export const eraseAsked = (ctx: SessionCtx) => async () => {
 
 /** Moves a session to another project, or answers what it would allow there. */
 export const moveToProject = (ctx: SessionCtx) => async (sessionId: string, project: string, accepted: string[]) => {
-  if (!ctx.client) throw notConnected();
-  const result = await moveSession(ctx.client, sessionId, project, accepted);
+  const { client } = ctx;
+  if (!client || !isAttachedDaemon(client)) throw notConnected();
+  const result = await moveSession(client, sessionId, project, accepted);
+  if (!isAttachedDaemon(client)) throw notConnected();
   // Its row moves now; the daemon's own summary follows.
   if (result.moved) patchSummary(ctx, sessionId, { environment_id: project });
   return result;
