@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, Usage};
 use imperium_engine::ratio::{
     ConvCall, ConvMessage, HarnessTurn, HarnessWatch, HostConfig, LastUsage, ModelEntry, RatioHost,
-    SafePoints, chain,
+    SafePoints, TurnInput, chain, compile, run_turn,
 };
 use imperium_engine::{BudgetGate, BudgetVerdict};
 use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion, ModelError};
@@ -19,7 +19,9 @@ use ratio::host::{
     ChatRequest as RatioChat, ConvId, DeniedBy, EffectCtx, EffectKey, Host, HostError,
     ModelResponse, OpFamily, Operation,
 };
-use ratio::{CancelToken, Labels, Value};
+use ratio::{
+    CancelToken, Labels, Limits, MemoryRegistry, PackageId, PackageName, RelPath, Source, Value,
+};
 
 const WINDOW: u64 = 8_000;
 const MAIN: i64 = 1;
@@ -47,8 +49,10 @@ fn runtime() -> tokio::runtime::Runtime {
 struct Endpoint {
     /// Every request, as the text of its messages.
     sent: Mutex<Vec<String>>,
-    /// Whether a summary fails.
+    /// Whether a summary returns no text.
     mute: bool,
+    /// Whether a summary request fails at the endpoint.
+    fail_summary: bool,
     /// Whether the engine serves it as a local model.
     local: bool,
     /// Cancelled while a summary is written, as a stop or a plain No during it does.
@@ -110,6 +114,13 @@ impl ChatClient for Endpoint {
             let summary = text.contains(SUMMARY_PROMPT);
             if summary {
                 lock(&self.caps).push(max_tokens);
+                if self.fail_summary {
+                    return Err(ModelError::Status {
+                        status: 400,
+                        body: "the endpoint refused the summary".to_owned(),
+                        retry_after_s: None,
+                    });
+                }
                 *lock(&self.summary_input) += tokens;
                 if let Some(stopped) = &self.stopped {
                     stopped.cancel();
@@ -728,6 +739,72 @@ fn a_summary_counts_against_the_budgets_of_the_session_and_the_frame() {
         charges.iter().map(|(_, u)| u.input_tokens).sum::<u64>()
     );
     assert_eq!(output, OUTPUT * 16);
+}
+
+#[test]
+fn a_failed_summary_is_charged_once_to_the_frame() {
+    let charged = Arc::new(LastUsage::default());
+    let sink = Arc::clone(&charged);
+    let endpoint = Endpoint {
+        fail_summary: true,
+        ..Endpoint::default()
+    };
+    let fixture = Fixture::with(endpoint, move |config| config.usage = Some(sink));
+    let conv = fixture.start_main(TASK);
+    for n in 0..10 {
+        fixture.read_file(conv, n, Labels::NONE);
+    }
+
+    let source = r#"
+meta { name: "window_probe", version: "0.1.0", description: "Inspect a turn's model usage" }
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let reply = model.chat(conv)
+  let used = spent()
+  { text: "{reply.text} {used.model_calls} {used.tokens}", status: ReplyStatus.done }
+}
+"#;
+    let mut registry = MemoryRegistry::new();
+    let package = PackageId::new(Source::User, PackageName::parse("window_probe").unwrap());
+    let path = RelPath::parse("main.ratio").unwrap();
+    registry.set_entry(&package, path.clone());
+    registry.add_file(&package, path, source.as_bytes().to_vec());
+    let program = compile(&registry, "user:window_probe").expect("a harness");
+    let input = TurnInput {
+        message: TASK.to_owned(),
+        ..TurnInput::default()
+    };
+    let turn = ratio::block_on(run_turn(
+        &fixture.host,
+        &program,
+        &input,
+        Limits::default(),
+        CancelToken::new(),
+    ))
+    .expect("the turn runs");
+
+    assert_eq!(fixture.client.summaries(), 1);
+    assert_eq!(fixture.client.requests(false).len(), 1);
+    assert!(
+        turn.notices
+            .iter()
+            .any(|notice| notice.contains("the endpoint refused the summary"))
+    );
+    let charges = charged.charges();
+    assert_eq!(charges.len(), 2);
+    assert!(charges[0].1.input_tokens > 0);
+    let tokens: u64 = charges
+        .iter()
+        .map(|(_, usage)| usage.input_tokens + usage.output_tokens)
+        .sum();
+    assert_eq!(
+        turn.reply.expect("the main reply").text,
+        format!("ok 2 {tokens}")
+    );
 }
 
 /// A budget that is used up once a call to the endpoint was a summary.

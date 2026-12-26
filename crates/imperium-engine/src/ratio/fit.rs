@@ -574,9 +574,8 @@ async fn summarise(
     call.admit()?;
     let request = compact::summary_request(older, allowance * 3 / 4);
     let mut stream = call.start_summary(request);
-    let failed = match collect(&mut stream, None).await {
+    let failed = match collect(&mut stream, None, Some(&call.cx.compactor)).await {
         Ok(got) => {
-            call.cx.compactor.record(got.end.usage);
             if got.end.finish == Finish::Cancelled {
                 return Err(call.cancelled());
             }
