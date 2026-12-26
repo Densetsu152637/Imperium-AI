@@ -38,6 +38,7 @@ Edge and error branches
 | 10 | Repo layout file malformed | "Repo layout ignored" badge with the reason |
 | 12 | Sheet open and Esc | Closes the sheet and returns focus to the opener |
 | 13 | Resources starts with a watchdog warning taller than its body | The body shows complete warning lines from the top. Scroll inside Resources to read the rest. |
+| 13 | A crowded rail starts Approvals with a tall pending card | The summary starts with a complete line. Scroll inside the panel to read the rest and reach Allow or Deny. |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |

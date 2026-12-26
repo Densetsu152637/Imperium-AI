@@ -9,3 +9,24 @@ export function wholePanelEdge(bottom: number, spans: Span[]): number {
   }
   return edge;
 }
+
+type BorderedBox = Span & { contents: Span[] };
+
+/**
+ * Fit whole bordered boxes when that leaves useful content. Otherwise, let a box flow past
+ * the edge if it encloses an independently fitting line or control. The edge never intersects an atomic span.
+ */
+export function restingPanelEdge(
+  top: number,
+  bottom: number,
+  atoms: Span[],
+  boxes: BorderedBox[],
+  useful: Span[] = atoms,
+): number {
+  const fits = (atom: Span, edge: number) => atom.top >= top && atom.bottom <= edge;
+  const strict = wholePanelEdge(bottom, [...atoms, ...boxes]);
+  if (useful.some((atom) => fits(atom, strict))) return strict;
+  const content = wholePanelEdge(bottom, atoms);
+  const atomicBoxes = boxes.filter((box) => !box.contents.some((atom) => fits(atom, content)));
+  return wholePanelEdge(content, atomicBoxes);
+}

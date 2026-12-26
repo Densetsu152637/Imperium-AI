@@ -54,10 +54,16 @@ function panelFit(body: Locator, usefulText?: string): Promise<{ whole: boolean;
       const top = box.top + owner.clientTop;
       return { left, top, right: left + owner.clientWidth, bottom: top + owner.clientHeight };
     };
-    const record = (box: Box, owner: Element, label: string, control: boolean, useful: boolean) => {
+    const controls = "button, input, textarea, select, a[href], summary, [role='button'], [role='checkbox'], [role='radio'], [role='switch'], [role='tab'], [role='combobox'], [role='textbox'], [role='slider'], [role='option'], [role^='menuitem']";
+    type Piece = { owner: Element; box: Box; label: string };
+    const wholeContent: Piece[] = [];
+    const cutBorders: Piece[] = [];
+    const record = ({ box, owner, label }: Piece, kind: "line" | "control" | "border", useful: boolean) => {
       if (box.right - box.left < 2 || box.bottom - box.top < 2) return;
       let insideRail = true;
-      for (let clip: Element | null = control ? owner.parentElement : owner; clip; clip = clip === rail ? null : clip.parentElement) {
+      let cutContent = false;
+      let cutBodyBorder = false;
+      for (let clip: Element | null = kind === "line" ? owner : owner.parentElement; clip; clip = clip === rail ? null : clip.parentElement) {
         const style = getComputedStyle(clip);
         const clipsX = style.overflowX !== "visible";
         const clipsY = style.overflowY !== "visible";
@@ -65,30 +71,32 @@ function panelFit(body: Locator, usefulText?: string): Promise<{ whole: boolean;
         const edge = clientBox(clip);
         if ((clipsX && (box.right <= edge.left + near || box.left >= edge.right - near)) ||
             (clipsY && (box.bottom <= edge.top + near || box.top >= edge.bottom - near))) return;
-        const along = clipsX && (box.left < edge.left - near || box.right > edge.right + near);
-        const across = clipsY && (box.top < edge.top - near || box.bottom > edge.bottom + near);
-        // The notice border can meet the scroll edge. The lines and controls inside it
-        // are checked separately, and horizontal or intermediate clips still count.
-        const noticeBorderAtBodyEdge = clip === element && control && owner.matches(".notice-box");
-        const cut = (across && !noticeBorderAtBodyEdge) || (along && (control || style.textOverflow !== "ellipsis"));
-        if (!cut) continue;
-        if (clip !== rail) {
-          result.cuts.push(label);
-          return;
-        }
-        insideRail = false;
+        const along = clipsX && (box.left < edge.left - near || box.right > edge.right + near) &&
+          (kind !== "line" || style.textOverflow !== "ellipsis");
+        const above = clipsY && box.top < edge.top - near;
+        const below = clipsY && box.bottom > edge.bottom + near;
+        const across = above || below;
+        if (!along && !across) continue;
+        if (clip === rail) insideRail = false;
+        else if (clip === element && kind === "border" && below && !above && !along) cutBodyBorder = true;
+        else cutContent = true;
       }
-      if (useful && insideRail) result.whole = true;
+      if (cutContent) result.cuts.push(label);
+      else if (cutBodyBorder) cutBorders.push({ box, owner, label });
+      else if (insideRail && (kind === "control" || (kind === "line" && !owner.closest(controls)))) {
+        wholeContent.push({ box, owner, label });
+        if (useful) result.whole = true;
+      }
     };
     const shown = (owner: Element) => getComputedStyle(owner).visibility !== "hidden" && !owner.closest(".visually-hidden, [hidden]");
     for (const owner of element.querySelectorAll("*")) {
       if (!shown(owner)) continue;
-      const control = owner.matches("button, input, textarea, select, a[href], [role='switch']");
+      const control = owner.matches(controls);
       const style = getComputedStyle(owner);
       const edged = style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 && style.borderTopColor !== "rgba(0, 0, 0, 0)";
       if (control || edged) {
         const label = owner.getAttribute("aria-label") ?? (owner.textContent?.trim().slice(0, 30) || owner.tagName);
-        record(owner.getBoundingClientRect(), owner, label, true, control && usefulText === undefined);
+        record({ box: owner.getBoundingClientRect(), owner, label }, control ? "control" : "border", usefulText === undefined);
       }
     }
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -98,7 +106,16 @@ function panelFit(body: Locator, usefulText?: string): Promise<{ whole: boolean;
       if (!owner || !text || !shown(owner)) continue;
       const range = document.createRange();
       range.selectNodeContents(node);
-      for (const line of range.getClientRects()) record(line, owner, text.slice(0, 30), false, usefulText === undefined || text === usefulText);
+      for (const box of range.getClientRects()) {
+        record({ box, owner, label: text.slice(0, 30) }, "line", usefulText === undefined || text === usefulText);
+      }
+    }
+    // A flowing border is needed only when keeping the leading boxes whole would hide every
+    // line and control. Each such box must actually contain a whole independent item.
+    const firstCutBorder = Math.min(...cutBorders.map(({ box }) => box.top));
+    const wholeBeforeBorder = wholeContent.some(({ box }) => box.bottom <= firstCutBorder + near);
+    for (const { owner, label } of cutBorders) {
+      if (wholeBeforeBorder || !wholeContent.some((piece) => owner.contains(piece.owner))) result.cuts.push(label);
     }
     return result;
   }, usefulText);
@@ -288,12 +305,19 @@ test("populated panels expose whole content at every window size", async ({ page
     const probe = document.createElement("button");
     probe.textContent = "Clipped resource control";
     Object.assign(probe.style, { position: "absolute", top: "calc(100% - 12px)", left: "8px", height: "24px" });
-    element.append(probe);
+    const box = document.createElement("div");
+    box.setAttribute("aria-label", "Clipped short box");
+    box.textContent = "Short note";
+    Object.assign(box.style, {
+      position: "absolute", top: "calc(100% - 18px)", right: "8px", height: "24px",
+      border: "1px solid currentColor", fontSize: "10px", lineHeight: "12px",
+    });
+    element.append(probe, box);
   });
   await expect(resources).toBeFocused();
   const clipped = await panelFit(resources);
   expect(clipped.whole).toBe(true);
-  expect(clipped.cuts).toContain("Clipped resource control");
+  expect(clipped.cuts).toEqual(expect.arrayContaining(["Clipped resource control", "Clipped short box"]));
 });
 
 test("a watchdog notice taller than the Resources body shows whole lines at rest", async ({ page, daemon }) => {
@@ -317,5 +341,42 @@ test("a watchdog notice taller than the Resources body shows whole lines at rest
   expect(await body.evaluate((element) => ({ focused: element.matches(":focus-within"), top: element.scrollTop }))).toEqual({
     focused: false,
     top: 0,
+  });
+});
+
+test.describe("with Approvals in a crowded rail", () => {
+  test.use({
+    store: {
+      layout: {
+        arrangement: [
+          { id: "left", panels: ["project-list"] },
+          { id: "main", panels: ["session"] },
+          { id: "right", panels: ["approvals", "agents", "review", "models", "telemetry", "resources", "usage", "worktrees", "preview", "browser"] },
+        ],
+        environment: "env-demo",
+        session: "s1",
+      },
+    },
+  });
+
+  test("the first pending approval shows a complete summary line at rest", async ({ page, daemon }) => {
+    const summary = "Push the revised parser and its regression coverage to the review branch.";
+    daemon.on("approvals.list", () => ({
+      approvals: [{ id: 1, kind: "push", summary, requested_at: "2026-12-26T00:00:00Z" }],
+    }));
+    await page.setViewportSize({ width: 860, height: 700 });
+    await openApp(page);
+    const body = page.locator("#panel-body-approvals");
+    const card = body.getByRole("group", { name: "Approval request" });
+    await expect(card.getByText(summary)).toBeAttached();
+    await revealBody(body);
+    expect(await card.evaluate((element) =>
+      element.getBoundingClientRect().height > (element.closest(".panel-body")?.clientHeight ?? Infinity),
+    )).toBe(true);
+    await expect.poll(() => panelFit(body, summary)).toEqual({ whole: true, cuts: [] });
+    expect(await body.evaluate((element) => ({ focused: element.matches(":focus-within"), top: element.scrollTop }))).toEqual({
+      focused: false,
+      top: 0,
+    });
   });
 });

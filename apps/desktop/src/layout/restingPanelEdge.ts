@@ -1,32 +1,42 @@
 import { useEffect, type RefObject } from "react";
 
-import { wholePanelEdge } from "./wholePanelEdge.ts";
+import { restingPanelEdge } from "./wholePanelEdge.ts";
 
-type Span = { top: number; bottom: number };
+type Piece = { box: DOMRect; owner: Element; whole: boolean };
 const TRIM = "--panel-rest-trim";
-const CONTROL = "button, input, textarea, select, a[href], [role='switch']";
+const CONTROL = "button, input, textarea, select, a[href], summary, [role='button'], [role='checkbox'], [role='radio'], [role='switch'], [role='tab'], [role='combobox'], [role='textbox'], [role='slider'], [role='option'], [role^='menuitem']";
 
-/** Rectangles beyond an intermediate clip (for example a folded empty-state item) do not draw. */
-function drawsInBody(rect: DOMRect, start: Element | null, body: HTMLElement): boolean {
-  if (rect.width < 2 || rect.height < 2) return false;
-  for (let clip = start; clip && clip !== body; clip = clip.parentElement) {
+/** A fragment can intersect the body without being an independently readable descendant. */
+function fragmentVisibility(rect: DOMRect, start: Element | null, body: HTMLElement, text: boolean): "whole" | "partial" | "outside" {
+  if (rect.width < 2 || rect.height < 2) return "outside";
+  let whole = true;
+  for (let clip = start; clip; clip = clip === body ? null : clip.parentElement) {
     const style = getComputedStyle(clip);
-    if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const clipsX = style.overflowX !== "visible";
+    // The body's lower edge is being fitted. Only intermediate boxes constrain vertical visibility.
+    const clipsY = clip !== body && style.overflowY !== "visible";
+    if (!clipsX && !clipsY) continue;
     const box = clip.getBoundingClientRect();
     const left = box.left + clip.clientLeft;
     const top = box.top + clip.clientTop;
-    if (style.overflowX !== "visible" && (rect.right <= left || rect.left >= left + clip.clientWidth)) return false;
-    if (style.overflowY !== "visible" && (rect.bottom <= top || rect.top >= top + clip.clientHeight)) return false;
+    const right = left + clip.clientWidth;
+    const bottom = top + clip.clientHeight;
+    if ((clipsX && (rect.right <= left || rect.left >= right)) || (clipsY && (rect.bottom <= top || rect.top >= bottom))) return "outside";
+    if (clipsX && (rect.left < left - 1 || rect.right > right + 1) && (!text || style.textOverflow !== "ellipsis")) whole = false;
+    if (clipsY && (rect.top < top - 1 || rect.bottom > bottom + 1)) whole = false;
   }
-  return true;
+  return whole ? "whole" : "partial";
 }
 
-function contentSpans(body: HTMLElement, bottom: number): Span[] {
-  const spans: Span[] = [];
+function contentSpans(body: HTMLElement, bottom: number): { atoms: Piece[]; borders: Piece[] } {
+  const atoms: Piece[] = [];
+  const borders: Piece[] = [];
   const shown = (element: Element) =>
     !element.closest(".visually-hidden, [hidden]") && getComputedStyle(element).visibility !== "hidden";
-  const record = (rect: DOMRect, clip: Element | null) => {
-    if (rect.top < bottom && drawsInBody(rect, clip, body)) spans.push(rect);
+  const record = (pieces: Piece[], box: DOMRect, owner: Element, text = false) => {
+    if (box.top >= bottom) return;
+    const visibility = fragmentVisibility(box, text ? owner : owner.parentElement, body, text);
+    if (visibility !== "outside") pieces.push({ box, owner, whole: visibility === "whole" });
   };
 
   for (const element of body.querySelectorAll("*")) {
@@ -35,20 +45,19 @@ function contentSpans(body: HTMLElement, bottom: number): Span[] {
     const style = getComputedStyle(element);
     const edged = style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 &&
       style.borderTopColor !== "rgba(0, 0, 0, 0)";
-    // A notice is flowing text inside a decorative border. Its lines and any action still
-    // count individually, even when the notice itself is taller than the visible body.
-    if (element.matches(CONTROL) || (edged && !element.matches(".notice-box"))) record(rect, element.parentElement);
+    if (element.matches(CONTROL)) record(atoms, rect, element);
+    else if (edged) record(borders, rect, element);
   }
 
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   const range = document.createRange();
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const owner = node.parentElement;
-    if (!owner || !node.textContent?.trim() || !shown(owner)) continue;
+    if (!owner || !node.textContent?.trim() || !shown(owner) || owner.closest(CONTROL)) continue;
     range.selectNodeContents(node);
-    for (const rect of range.getClientRects()) record(rect, owner);
+    for (const rect of range.getClientRects()) record(atoms, rect, owner, true);
   }
-  return spans;
+  return { atoms, borders };
 }
 
 function fitRestingEdge(body: HTMLElement): void {
@@ -61,7 +70,14 @@ function fitRestingEdge(body: HTMLElement): void {
   let next = 0;
   if (body.scrollTop <= 1 && height > 0 && body.scrollHeight > height + 1) {
     const bottom = top + height;
-    const edge = wholePanelEdge(bottom, contentSpans(body, bottom));
+    const { atoms, borders } = contentSpans(body, bottom);
+    const useful = atoms.filter((atom) => atom.whole);
+    const boxes = borders.map(({ box, owner }) => ({
+      top: box.top,
+      bottom: box.bottom,
+      contents: useful.filter((atom) => owner.contains(atom.owner)).map((atom) => atom.box),
+    }));
+    const edge = restingPanelEdge(top, bottom, atoms.map((atom) => atom.box), boxes, useful.map((atom) => atom.box));
     const padding = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
     next = Math.min(Math.ceil(bottom - Math.max(edge, top)), Math.max(0, Math.floor(height - padding)));
   }

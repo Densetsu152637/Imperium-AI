@@ -93,7 +93,7 @@
 /* Leave each open panel room for its header, body padding and a useful first row. Only the
    stack scrolls when the cells cannot fit; every body still scrolls through its own content. */
 .split-column.rail {
-  --stack-panel-min: calc(var(--panel-header-h) + var(--sp-1) + 2 * var(--sp-2) + var(--control-h));
+  --stack-panel-min: calc(var(--panel-header-h) + var(--sp-1) + 2 * var(--sp-2) + var(--control-h) + var(--sp-4));
   overflow-y: auto;
 }
 
