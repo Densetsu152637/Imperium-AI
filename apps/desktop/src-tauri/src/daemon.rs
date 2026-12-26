@@ -212,7 +212,7 @@ pub async fn daemon_endpoint<R: Runtime>(
     control: tauri::State<'_, DaemonControl>,
     autostart: Option<bool>,
 ) -> Result<DaemonConnection, String> {
-    crate::remote_servers::refuse_local(&window)?;
+    crate::remote_servers::select_local(&window)?;
     if window.label() == "main" {
         hold_lease(&app, &control);
     }

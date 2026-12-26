@@ -14,7 +14,7 @@ import type { Report } from "../useFailures";
 type Setter<T> = Dispatch<SetStateAction<T>>;
 
 /** The merge dialog's state: the branch, the daemon's dry run (then the merge's own result) and why it refused. */
-export type Merging = { branch: string; result: SessionMergeResult | null; error: string | null; busy: boolean } | null;
+export type Merging = { client: DaemonClient; branch: string; result: SessionMergeResult | null; error: string | null; busy: boolean } | null;
 
 /** The session search hit to scroll to, until another session is chosen. */
 export type SearchFocus = { sessionId: string; index: number; nonce: number } | null;

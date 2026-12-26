@@ -49,10 +49,13 @@ export function openServer(name: string): RemoteAttempt {
   const notifications = new Set<(value: Notification) => void>();
   const closeListeners = new Set<() => void>();
   const early: Notification[] = [];
+  // Finish native reservation before cancellation can be delivered. The subsequent open
+  // only consumes the existing handle and can arrive after its close without selecting it.
+  const registered = invoke<null>("remote_open", { handle, events: new Channel<RelayEvent>() });
   let pendingClose: Promise<void> | undefined;
   const close = (): Promise<void> => {
     if (pendingClose) return pendingClose;
-    pendingClose = invoke<void>("remote_close", { handle }).catch(() => undefined);
+    pendingClose = registered.then(() => invoke<void>("remote_close", { handle })).catch(() => undefined);
     events.onmessage = () => {};
     early.length = 0;
     notifications.clear();
@@ -92,12 +95,11 @@ export function openServer(name: string): RemoteAttempt {
       void close();
     }
   };
-  const client = invoke<HandshakeResult>("remote_open", { name, handle, events }).then(async (handshake) => {
-    if (pendingClose) {
-      // A close sent while the open was still being delivered must retire the completed handle.
-      await invoke<void>("remote_close", { handle }).catch(() => undefined);
-      throw relayError(null);
-    }
+  const client = registered.then(() => {
+    if (pendingClose) throw relayError(null);
+    return invoke<HandshakeResult>("remote_open", { name, handle, events });
+  }).then((handshake) => {
+    if (pendingClose) throw relayError(null);
     const authenticated = new DaemonClient(transport);
     authenticated.daemon = handshake;
     return authenticated;

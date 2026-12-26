@@ -57,7 +57,7 @@ export const projectsPanel = ({ state, actions, workspace }: PanelCtx): PanelSpe
         onSelect={selectSession}
         onSetPinned={setSessionPinned}
         onSetArchived={setSessionArchived}
-        onMove={(sessionId, to) => overlays.setMoving({ sessionId, to })}
+        onMove={client ? (sessionId, to) => overlays.setMoving({ client, sessionId, to }) : undefined}
         onDelete={client && client.daemon?.server !== true ? overlays.setDeleting : undefined}
         onRename={renameSession}
         onExport={exportSessionTranscript}

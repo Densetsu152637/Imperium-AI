@@ -6,9 +6,7 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 use imperium_client::SpkiPin;
-use imperium_config::{
-    AutoSecrets, Paths, SecretName, SecretStore as _, ssh_server::SshServerFolder,
-};
+use imperium_config::{AutoSecrets, Paths, SecretName, SecretStore, ssh_server::SshServerFolder};
 use serde::{Deserialize, Serialize};
 
 const LIMIT: u64 = 16 * 1024;
@@ -193,13 +191,17 @@ pub(super) fn remove(name: &str) -> Result<(), &'static str> {
 }
 
 pub(super) fn tls_token(name: &str) -> Result<String, &'static str> {
+    let paths = Paths::from_env().map_err(|_| "Could not locate the native secret store.")?;
+    let secrets =
+        AutoSecrets::open(&paths).map_err(|_| "Could not open the native secret store.")?;
+    credential(&secrets, name)
+}
+
+fn credential(secrets: &dyn SecretStore, name: &str) -> Result<String, &'static str> {
     check_name(name)?;
     let secret: SecretName = format!("remote.desktop.{name}.token")
         .parse()
         .map_err(|_| "The server name cannot name a secret.")?;
-    let paths = Paths::from_env().map_err(|_| "Could not locate the native secret store.")?;
-    let secrets =
-        AutoSecrets::open(&paths).map_err(|_| "Could not open the native secret store.")?;
     secrets
         .load(&secret)
         .map_err(|_| "Could not load the server credential.")?
@@ -214,6 +216,27 @@ pub(super) fn usable_token(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_secret_does_not_become_part_of_serialized_profile_metadata() {
+        let secrets = imperium_config::MemorySecrets::default();
+        let name: SecretName = "remote.desktop.example.token".parse().unwrap();
+        let sentinel = "native-test-bearer-63-10";
+        secrets.store(&name, sentinel).unwrap();
+        let mut profile = ServerProfile {
+            name: "example".into(),
+            target: Target::Tls {
+                url: "wss://example.test/".into(),
+                pin: "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            },
+        };
+        profile.validate().unwrap();
+        assert_eq!(credential(&secrets, &profile.name).unwrap(), sentinel);
+        let saved = serde_json::to_string_pretty(&profile).unwrap();
+        assert!(saved.contains("wss://example.test/rpc"));
+        assert!(!saved.contains(sentinel));
+        assert!(!saved.contains("\"token\""));
+    }
 
     #[test]
     fn records_cannot_accept_credential_fields_or_addresses() {

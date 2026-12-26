@@ -42,6 +42,9 @@ export const attachDaemon = (connection: DaemonConnection | null, client: Caller
   attachedClient.set(client);
 };
 
+/** Whether an asynchronous action still belongs to the window's connected peer. */
+export const isAttachedDaemon = (client: Caller): boolean => attachedClient.get() === client;
+
 /** The URL of the daemon this window is attached to; empty when none. The terminal relay compares it with the local one. */
 export const attachedUrl = (): string => attached.get()?.url ?? "";
 
