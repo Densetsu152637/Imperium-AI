@@ -62,6 +62,30 @@ function placeComment(overlay: HTMLElement, range: Range, transcript: HTMLElemen
   overlay.style.left = `${clamp(left, minLeft, maxLeft)}px`;
 }
 
+/** Whether a portal can accept interaction on behalf of its owning transcript. */
+export function canUseCommentTranscript(transcript: HTMLElement | null): transcript is HTMLElement {
+  return transcript !== null
+    && transcript.isConnected
+    && transcript.closest("[hidden], [inert]") === null
+    && transcript.getClientRects().length > 0
+    && getComputedStyle(transcript).visibility === "visible";
+}
+
+/** Mirrors the visibility and inert state of the transcript and its pane ancestors. */
+export function observeCommentAvailability(transcript: HTMLElement, onChange: (available: boolean) => void): () => void {
+  const update = () => onChange(canUseCommentTranscript(transcript));
+  const mutations = new MutationObserver(update);
+  for (let element: HTMLElement | null = transcript; element; element = element.parentElement) {
+    mutations.observe(element, { attributes: true, attributeFilter: ["hidden", "inert", "class", "style"] });
+  }
+  window.addEventListener("resize", update);
+  update();
+  return () => {
+    mutations.disconnect();
+    window.removeEventListener("resize", update);
+  };
+}
+
 /** Places a mounted Comment control and follows layout changes while that selection is active. */
 export function observeCommentPosition(
   overlay: HTMLElement,

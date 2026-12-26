@@ -12,7 +12,7 @@ import { createPortal } from "react-dom";
 
 import { commentableMessage, comments, isCommentable } from "../sessions/comments";
 import { sequence } from "../shared/cell.ts";
-import { observeCommentPosition } from "./commentPlacement";
+import { canUseCommentTranscript, observeCommentAvailability, observeCommentPosition } from "./commentPlacement";
 
 /** Marks an assistant message's element: the only place a selection can be commented on. */
 export const COMMENT_TARGET = "data-comment-message";
@@ -58,7 +58,7 @@ type Pending = { range: Range; excerpt: string; message: Element; session: strin
 /** Get a copy of the current commentable selection, with its originating message and session. */
 function commentableSelection(container: HTMLElement | null, session: string): Pending | null {
   const selection = window.getSelection();
-  if (!container || !selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed || !canUseCommentTranscript(container)) return null;
   const range = selection.getRangeAt(0);
   const message = messageOf(range.startContainer);
   if (!message || !container.contains(message)) return null;
@@ -92,18 +92,32 @@ function CommentControls({ selection, container, writing, text, onOpen, onChange
   const button = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLFormElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const [available, setAvailable] = useState(false);
+
+  useLayoutEffect(() => {
+    const transcript = container.current;
+    if (!transcript) return;
+    return observeCommentAvailability(transcript, (canInteract) => {
+      const overlay = popup.current ?? button.current;
+      // Prevent focus while React processes the availability change.
+      if (overlay) overlay.inert = !canInteract;
+      setAvailable(canInteract);
+    });
+  }, [container]);
 
   useLayoutEffect(() => {
     const overlay = writing ? popup.current : button.current;
     const transcript = container.current;
-    if (!overlay || !transcript) return;
+    if (!available || !overlay || !transcript) return;
     return observeCommentPosition(overlay, selection.range, transcript, selection.message);
-  }, [container, selection, writing]);
+  }, [available, container, selection, writing]);
 
   useLayoutEffect(() => {
+    // Only opening the draft moves focus. Restoring the pane leaves focus where it is.
     if (writing) input.current?.focus({ preventScroll: true });
   }, [writing]);
 
+  if (!available) return null;
   // Fixed descendants of a contained panel can still be clipped by its rail in WebKit.
   return createPortal(writing ? (
     <form
@@ -209,7 +223,7 @@ export function CommentLayer({ sessionId, container }: { sessionId: string; cont
   };
 
   const add = () => {
-    if (!writing || !isCommentable(text)) return;
+    if (!writing || !isCommentable(text) || !canUseCommentTranscript(container.current)) return;
     const comment = comments.add(sessionId, writing.excerpt, text);
     ranges.delete(DRAFT);
     ranges.set(comment.id, { session: sessionId, range: writing.range });

@@ -35,6 +35,7 @@ Edge and error branches
 | 6 | No skills/prompts | Only the three built-ins listed |
 | 8 | No matches | Empty list / no picker |
 | 9 | Keep a selection while scrolling it out of view, or select another reply near an edge with a pending comment already listed | **Comment** stays reachable at the visible edge; its input fits and Escape cancels |
+| 9 | Open **Edit layout** while typing a comment, or open another pane's sheet | The comment input disappears while Session is unavailable. On return it shows the draft in the same session and waits for you to focus it |
 | 10 | "Follow new output" setting off | Output does not auto-scroll at all; button still appears |
 
 Accessibility per step
@@ -54,4 +55,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: the Send and Queue tooltips name the key chosen in Settings -> Chat (S-03); step 3 and the Offline branch changed.
 - 2026-12-23 BUG-730: step 10: a short scroll bar drag leaves the end; a wheel turn that cannot move the transcript, and content growing above the view, do not change following (#730).
-- 2026-12-26 APP-STAGE/COMMENT keeps the selection button and input within the window at step 9.
+- 2026-12-26 APP-STAGE/COMMENT keeps the selection button and input within the window at step 9 and suspends them while Session is unavailable.
