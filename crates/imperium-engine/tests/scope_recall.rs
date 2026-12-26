@@ -15,7 +15,6 @@ use imperium_api::{ToolCheck, ToolContext, ToolFuture, ToolGroup, ToolProvider, 
 use imperium_config::{HarnessMode, HarnessSettings};
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
-use imperium_protocol::session::SessionEvent;
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
 

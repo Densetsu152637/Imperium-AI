@@ -20,7 +20,7 @@ use imperium_engine::{Background, ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{AgentEvent, PauseCause, SessionEvent, SessionStatus};
 use imperium_tools::Workspace;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{Semaphore, broadcast};
 
 /// A load view the test sets.
