@@ -1,7 +1,7 @@
 import type { Attachment, SessionSendParams } from "@imperium/protocol";
 
 import { BUDGET_EXCEEDED } from "../src/models/budgets.ts";
-import { RpcFailure } from "./fake-daemon.ts";
+import { fakeSession, RpcFailure } from "./fake-daemon.ts";
 import { expect, test } from "./fixtures.ts";
 import { messageBox, openApp, panel } from "./journeys/journey.ts";
 
@@ -86,4 +86,53 @@ test("a running subagent keeps an unsent draft while the daemon is away", async 
   await expect(box).toHaveValue("Review error handling too");
   expect(daemon.called("session.send")).toEqual([]);
   expect(daemon.called("session.agent_resume")).toEqual([]);
+});
+
+test("a late built-in refusal restores the command only in the source session", async ({ page, daemon }) => {
+  const first = "Fix the parser";
+  const second = "Write the changelog";
+  daemon.sessions = [fakeSession("s1", first), fakeSession("s2", second)];
+  const command = "/code-review main";
+  const attempt = { session_id: "s1", command: "code_review", args: "main" };
+  const refusal = "The review command was refused.";
+  const newer = "Changelog draft";
+  const held = Promise.withResolvers<void>();
+  daemon.on("session.builtin", async () => {
+    await held.promise;
+    throw new Error(refusal);
+  });
+
+  await openApp(page);
+  const session = panel(page, "Session");
+  const sessions = panel(page, "Projects").getByRole("list", { name: "Sessions in demo" });
+  const box = messageBox(page);
+  const send = session.getByRole("button", { name: "Send" });
+  const openSession = async (title: string) => {
+    await sessions.getByRole("button").filter({ hasText: title }).click();
+    await expect(session.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  };
+
+  try {
+    await expect(session.getByRole("heading", { name: first, exact: true })).toBeVisible();
+    await box.fill(command);
+    await send.click();
+    await expect.poll(() => daemon.called("session.builtin")).toEqual([attempt]);
+    await openSession(second);
+    await box.fill(newer);
+  } finally {
+    held.resolve();
+  }
+
+  await expect(page.getByRole("alert").filter({ hasText: "Could not run the command" })).toContainText(refusal);
+  await expect(box).toHaveValue(newer);
+  await openSession(first);
+  await expect(box).toHaveValue(command);
+  expect(daemon.called("session.builtin")).toEqual([attempt]);
+
+  daemon.on("session.builtin", () => null);
+  await send.click();
+  await expect.poll(() => daemon.called("session.builtin")).toEqual([attempt, attempt]);
+  await expect(box).toHaveValue("");
+  await openSession(second);
+  await expect(box).toHaveValue(newer);
 });
