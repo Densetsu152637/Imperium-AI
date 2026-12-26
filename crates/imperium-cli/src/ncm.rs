@@ -3,11 +3,12 @@
 //! is searched for on `PATH` or downloaded ([`imperium_local::ncm_runtime`]).
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use imperium_config::Paths;
+use imperium_local::caller::Verdict;
 use imperium_local::ncm_runtime;
 use imperium_protocol::methods::EnvironmentInfo;
 
@@ -75,44 +76,14 @@ pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
     refuse_unless_interactive(std::io::stdin().is_terminal())?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
-    let path = std::path::absolute(&path)
-        .with_context(|| format!("could not resolve {}", path.display()))?;
     let environments = environment_overrides(&paths);
-    let candidate = ncm_runtime::inspect(&path, &agent_folders(&paths, &settings, &environments))
-        .map_err(anyhow::Error::msg)?;
-    println!("ncm-server to approve (not run yet):");
-    println!("  path:    {}", candidate.path.display());
-    println!("  size:    {} bytes", candidate.size);
-    println!("  SHA-256: {}", candidate.sha256);
-    println!(
-        "Imperium copies it to {} and runs only that copy, checked against this hash at every \
-         launch.",
-        ncm_runtime::copy_dir(paths.data_dir(), &candidate.sha256).display()
-    );
-    if !confirm("Approve this ncm-server?", false)? {
-        bail!("not approved; nothing changed");
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let approval = ncm_runtime::approve(
+    let approval = approve_server(
+        &path,
         paths.data_dir(),
-        &candidate,
-        now,
+        &agent_folders(&paths, &settings, &environments),
         caller,
-        ncm_runtime::probe,
-        |version| {
-            let question = format!(
-                "Its version ({}) does not say whether it was built with `--features cuda`. Was \
-                 it?",
-                version.unwrap_or("no answer to --version")
-            );
-            // Asked before anything is recorded: an answer that cannot be read leaves no
-            // approval behind.
-            confirm(&question, false).map_err(|error| error.to_string())
-        },
-    )
-    .map_err(anyhow::Error::msg)?;
+        || confirm("Approve this ncm-server?", false),
+    )?;
     imperium_config::set_user_setting(
         &paths,
         "runtime.ncm.custom_path",
@@ -131,6 +102,50 @@ pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
         approval.sha256
     );
     Ok(())
+}
+
+/// Inspects the supplied path and asks for the hash approval before installing or probing it.
+fn approve_server(
+    path: &Path,
+    data_dir: &Path,
+    forbidden: &[PathBuf],
+    caller: Verdict,
+    confirm_hash: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<ncm_runtime::Approval> {
+    let candidate = ncm_runtime::inspect(path, forbidden).map_err(anyhow::Error::msg)?;
+    println!("ncm-server to approve (not run yet):");
+    println!("  path:    {}", candidate.path.display());
+    println!("  size:    {} bytes", candidate.size);
+    println!("  SHA-256: {}", candidate.sha256);
+    println!(
+        "Imperium copies it to {} and runs only that copy, checked against this hash at every \
+         launch.",
+        ncm_runtime::copy_dir(data_dir, &candidate.sha256).display()
+    );
+    if !confirm_hash()? {
+        bail!("not approved; nothing changed");
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    ncm_runtime::approve(
+        data_dir,
+        &candidate,
+        now,
+        caller,
+        ncm_runtime::probe,
+        |version| {
+            let question = format!(
+                "Its version ({}) does not say whether it was built with `--features cuda`. Was \
+                 it?",
+                version.unwrap_or("no answer to --version")
+            );
+            // Asked before anything is recorded: an answer that cannot be read leaves no
+            // approval behind.
+            confirm(&question, false).map_err(|error| error.to_string())
+        },
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 /// `imperium runtime ncm status`: the approved build, and whether its copy is intact.
@@ -187,6 +202,34 @@ mod tests {
         assert!(crate::cli::Cli::try_parse_from(with_yes).is_err());
         let plain = ["imperium", "runtime", "ncm", "use", "/x/ncm-server"];
         assert!(crate::cli::Cli::try_parse_from(plain).is_ok());
+    }
+
+    #[test]
+    fn relative_paths_are_refused_before_the_hash_prompt() {
+        let data = tempfile::tempdir().unwrap();
+        let error = approve_server(
+            Path::new("ncm-server"),
+            data.path(),
+            &[],
+            Verdict::User,
+            || panic!("a relative path reached the hash prompt"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("is not an absolute path"));
+        assert!(!data.path().join("runtimes").exists());
+    }
+
+    #[test]
+    fn declining_the_hash_leaves_no_copy_or_approval() {
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let program = source.path().join(ncm_runtime::exe_name());
+        std::fs::write(&program, b"test build").unwrap();
+        let error = approve_server(&program, data.path(), &[], Verdict::User, || Ok(false))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "not approved; nothing changed");
+        assert!(!data.path().join("runtimes").exists());
+        assert!(ncm_runtime::approved(data.path()).unwrap().is_none());
     }
 
     #[test]

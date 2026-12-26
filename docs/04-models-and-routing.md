@@ -1599,12 +1599,12 @@ profiles over it, not models.
   removed). `imperium runtime ncm status` shows the approved build.
 - **Trust anchor.** The design rests on the data folder, and its protection is in place
   (#304, #330): `<data>/runtimes/` (`ncm-server/user.json` and the copies included) is refused to
-  agent file tools in every mode, and a command line naming it asks every time;
-  `imperium runtime ncm use` is floored (it asks in every permission mode, every time, and no
-  allow rule or "always" answer lifts it) and refuses in a process an agent's command started
-  (`refuse_for_agents`, the same as `runtime vllm setup|remove`); and the daemon answers
-  `config.set` of `runtime.ncm.custom_path` and the other runtime changes only to a process of
-  the user's own. These are **guards, not boundaries**
+  agent file tools in every mode, and a command line naming it asks every time in modes that
+  permit execution. `imperium runtime ncm use` also asks every time in those modes, and the
+  CLI refuses approval from a process an agent started. Plan mode refuses execution. Agent
+  commands to set or unset `runtime.ncm.*` are refused in every mode. On a desktop daemon,
+  the `config.set` RPC requires the user's own local connection for these keys, including
+  when the value is null to unset a key. These are **guards, not boundaries**
   ([05](05-tools-and-isolation.md)). The recorded residuals: another process of the same user
   running outside Imperium's tools can write the data folder, and with it `user.json` and a
   matching copy; the command-line floor reads text, so an interpreter or script that builds the
