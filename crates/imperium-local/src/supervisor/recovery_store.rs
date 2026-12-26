@@ -27,10 +27,23 @@ pub(super) struct RecoveryStore {
     clearing: Records,
     #[cfg(test)]
     pub(super) after_install: Option<AfterInstall>,
+    #[cfg(test)]
+    pub(super) boundary: Option<BoundaryHook>,
 }
 
 #[cfg(test)]
 type AfterInstall = Box<dyn FnMut(SnapshotName, &Records) -> io::Result<()> + Send>;
+
+#[cfg(test)]
+type BoundaryHook = Box<dyn FnMut(Boundary) -> io::Result<()> + Send>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Boundary {
+    VerifyReplacement(SnapshotName),
+    BeforeClearRemoval,
+    SyncClearRemoval,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SnapshotName {
@@ -45,12 +58,6 @@ impl SnapshotName {
             Self::Clearing => "clearing.json",
         }
     }
-}
-
-#[derive(PartialEq, Eq)]
-enum Commit {
-    Durable,
-    FinishClear,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +85,8 @@ impl RecoveryStore {
             clearing,
             #[cfg(test)]
             after_install: None,
+            #[cfg(test)]
+            boundary: None,
         })
     }
 
@@ -92,7 +101,7 @@ impl RecoveryStore {
         let mut paused = self.paused.clone();
         paused.insert(model, reason);
         // Even matching contents can be awaiting a directory sync from a failed write.
-        self.write(SnapshotName::Paused, paused, Commit::Durable)
+        self.write(SnapshotName::Paused, paused)
     }
 
     pub(super) fn clear(&mut self, model: &str, cancelled: impl Fn() -> bool) -> io::Result<()> {
@@ -103,22 +112,71 @@ impl RecoveryStore {
             // The live pause never reached disk. A verified successful boot can still clear it.
             return Ok(());
         };
-        // Leave durable evidence of the pending clear before removing the primary pause. If the
-        // main replacement is visible but its sync fails, reopening still sees this model paused.
-        let mut clearing = self.clearing.clone();
-        clearing.insert(model.to_owned(), reason);
-        self.write(SnapshotName::Clearing, clearing, Commit::Durable)?;
-
+        self.preserve_other_intents(model)?;
+        // The current intent remains durable through both replacement validation and sync.
+        self.write(
+            SnapshotName::Clearing,
+            BTreeMap::from([(model.to_owned(), reason)]),
+        )?;
         let mut paused = self.paused.clone();
         paused.remove(model);
-        self.write(SnapshotName::Paused, paused, Commit::Durable)?;
-        live_request(&cancelled)?;
+        self.write(SnapshotName::Paused, paused)?;
+        self.finish_clear(cancelled)
+    }
 
-        let mut clearing = self.clearing.clone();
-        clearing.remove(model);
-        // The clear commits at this replacement. If the final directory sync fails, a power loss
-        // can restore the conservative marker, but an ordinary restart sees the committed clear.
-        self.write(SnapshotName::Clearing, clearing, Commit::FinishClear)
+    fn preserve_other_intents(&mut self, model: &str) -> io::Result<()> {
+        // The final commit can unlink a single-model intent. Carry older unresolved entries
+        // into paused.json before that intent file is replaced, so they remain blocked.
+        let carry = self
+            .clearing
+            .keys()
+            .any(|other| other != model && !self.paused.contains_key(other));
+        if carry {
+            self.write(SnapshotName::Paused, self.records())?;
+        }
+        Ok(())
+    }
+
+    fn finish_clear(&mut self, cancelled: impl Fn() -> bool) -> io::Result<()> {
+        validate_directory(&self.dir)?;
+        let name = SnapshotName::Clearing;
+        let file = self.dir.join(name.filename());
+        if read_records(&self.dir, name)? != self.clearing {
+            return Err(invalid(
+                "the GPU recovery intent changed before the clear committed",
+            ));
+        }
+        #[cfg(test)]
+        self.at_boundary(Boundary::BeforeClearRemoval)?;
+
+        // Preparation and validation are complete. The last liveness check guards the only
+        // operation that can release the pause on restart: unlinking the private intent.
+        live_request(cancelled)?;
+        if let Err(error) = fs::remove_file(&file) {
+            // Local unlink is atomic. If its return value was ambiguous, only verified absence
+            // in the healthy directory confirms that the requested removal took effect.
+            validate_directory(&self.dir)?;
+            match fs::symlink_metadata(&file) {
+                Err(observed) if observed.kind() == io::ErrorKind::NotFound => {
+                    tracing::warn!(kind = ?error.kind(), "GPU recovery clear confirmed by journal readback");
+                }
+                _ => return Err(error),
+            }
+        }
+
+        self.clearing.clear();
+        #[cfg(test)]
+        let synced = self
+            .at_boundary(Boundary::SyncClearRemoval)
+            .and_then(|()| sync_directory(&self.dir));
+        #[cfg(not(test))]
+        let synced = sync_directory(&self.dir);
+        // A final sync failure can restore the old intent after power loss. An ordinary
+        // restart already sees the committed clear, so this cannot be reported as a failure.
+        if let Err(error) = synced {
+            tracing::warn!(kind = ?error.kind(), "GPU recovery clear committed but its last sync failed");
+        }
+        Ok(())
     }
 
     fn verify_unchanged(&self, model: &str) -> io::Result<()> {
@@ -136,56 +194,54 @@ impl RecoveryStore {
         Ok(())
     }
 
-    fn write(&mut self, name: SnapshotName, records: Records, commit: Commit) -> io::Result<()> {
-        let file = replace_snapshot(&self.dir, name, &records);
-        let stored = match name {
-            SnapshotName::Paused => &mut self.paused,
-            SnapshotName::Clearing => &mut self.clearing,
-        };
-        let file = match file {
-            Ok(file) => file,
-            Err(error) => {
-                // Only a verified candidate can reconcile an ambiguous replacement. In
-                // particular, the final intent removal either reads as committed or stays blocked.
-                if read_records(&self.dir, name).is_ok_and(|actual| actual == records) {
-                    *stored = records;
-                    if commit == Commit::FinishClear {
-                        tracing::warn!(kind = ?error.kind(), "GPU recovery clear confirmed by journal readback");
-                        return Ok(());
-                    }
-                }
-                return Err(error);
-            }
-        };
-        // An installed replacement is now readable. A later sync failure must not leave the
-        // in-memory copy behind and make unrelated pauses look like outside modifications.
-        *stored = records;
+    fn write(&mut self, name: SnapshotName, records: Records) -> io::Result<()> {
+        let replaced = replace_snapshot(&self.dir, name, &records);
+        let installed = replaced.is_ok();
+        let finished = replaced.and_then(|file| self.verify_install(name, &records, &file));
+
+        // Reconcile every post-replacement error, including metadata and access validation.
+        // A successful namespace operation supplies the expected snapshot even if the first
+        // readback fails. Future writes verify it before updating anything. The clear intent
+        // remains in effect on any failure here; only finish_clear can commit a clear.
+        let visible = finished.is_ok()
+            || validate_directory(&self.dir)
+                .and_then(|()| read_records(&self.dir, name))
+                .map_or(installed, |actual| actual == records);
+        if visible {
+            *match name {
+                SnapshotName::Paused => &mut self.paused,
+                SnapshotName::Clearing => &mut self.clearing,
+            } = records;
+        }
+        finished
+    }
+
+    fn verify_install(
+        &mut self,
+        name: SnapshotName,
+        #[cfg_attr(not(test), allow(unused_variables))] records: &Records,
+        file: &fs::File,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        self.at_boundary(Boundary::VerifyReplacement(name))?;
         validate_file(&self.dir.join(name.filename()), &file.metadata()?)?;
         #[cfg(test)]
-        let synced = self
-            .after_install
-            .as_mut()
-            .map_or(Ok(()), |hook| hook(name, stored))
-            .and_then(|()| sync_snapshot(&file, &self.dir));
-        #[cfg(not(test))]
-        let synced = sync_snapshot(&file, &self.dir);
-        if commit == Commit::FinishClear {
-            if let Err(error) = synced {
-                tracing::warn!(kind = ?error.kind(), "GPU recovery clear committed but its last sync failed");
-            }
-            return Ok(());
+        if let Some(hook) = self.after_install.as_mut() {
+            hook(name, records)?;
         }
-        synced
+        file.sync_all()?;
+        sync_directory(&self.dir)
+    }
+
+    #[cfg(test)]
+    fn at_boundary(&mut self, boundary: Boundary) -> io::Result<()> {
+        self.boundary.as_mut().map_or(Ok(()), |hook| hook(boundary))
     }
 }
 
-fn sync_snapshot(
-    file: &fs::File,
-    #[cfg_attr(not(unix), allow(unused_variables))] dir: &Path,
-) -> io::Result<()> {
-    file.sync_all()?;
+fn sync_directory(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
+    fs::File::open(path)?.sync_all()?;
     Ok(())
 }
 

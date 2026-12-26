@@ -94,13 +94,17 @@ fn syncing_a_committed_clear_can_fail_without_reinterpreting_it_as_a_failed_clea
     let data = tempfile::tempdir().unwrap();
     let mut store = RecoveryStore::open(data.path()).unwrap();
     store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
-    store.after_install = Some(Box::new(|name, records| {
-        if name == SnapshotName::Clearing && records.is_empty() {
+    let tested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran = tested.clone();
+    store.boundary = Some(Box::new(move |boundary| {
+        if boundary == Boundary::SyncClearRemoval {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(io::Error::other("synthetic final sync failure"));
         }
         Ok(())
     }));
     store.clear("a", || false).unwrap();
+    assert!(tested.load(std::sync::atomic::Ordering::Relaxed));
     assert!(
         RecoveryStore::open(data.path())
             .unwrap()
@@ -146,4 +150,49 @@ fn a_recovery_directory_readable_by_other_accounts_is_unavailable() {
     imperium_ipc::restrict_folder_to_current_user(&recovery).unwrap();
     assert!(denied);
     assert!(RecoveryStore::open(data.path()).is_ok());
+}
+
+#[test]
+fn a_post_install_validation_failure_preserves_the_pause_through_later_clears() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
+    let mut fail_once = true;
+    store.boundary = Some(Box::new(move |boundary| {
+        if boundary == Boundary::VerifyReplacement(SnapshotName::Paused) && fail_once {
+            fail_once = false;
+            return Err(io::Error::other(
+                "synthetic installed file metadata failure",
+            ));
+        }
+        Ok(())
+    }));
+
+    let error = store.clear("a", || false).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "synthetic installed file metadata failure"
+    );
+    assert!(
+        store.paused.is_empty(),
+        "the installed primary no longer contains the pause"
+    );
+    let expected = BTreeMap::from([("a".into(), RecoveryPause::DeviceLost)]);
+    assert_eq!(store.records(), expected);
+    assert_eq!(
+        RecoveryStore::open(data.path()).unwrap().records(),
+        expected
+    );
+
+    store.pause("b".into(), RecoveryPause::CrashBurst).unwrap();
+    store.clear("b", || false).unwrap();
+    assert!(
+        store.clearing.is_empty(),
+        "the later clear commits independently"
+    );
+    assert_eq!(store.records(), expected);
+    assert_eq!(
+        RecoveryStore::open(data.path()).unwrap().records(),
+        expected
+    );
 }

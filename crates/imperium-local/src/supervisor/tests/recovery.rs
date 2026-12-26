@@ -505,3 +505,97 @@ async fn a_stalled_recovery_clear_does_not_claim_the_swap_gate() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn cancellation_or_backend_exit_before_intent_removal_keeps_the_pause() {
+    use super::super::recovery::RecoveryPause;
+    use super::super::recovery_store::Boundary;
+
+    for abort in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        let mut store = RecoveryStore::open(data.path()).unwrap();
+        store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
+        let (entered, prepared) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut entered = Some(entered);
+        store.boundary = Some(Box::new(move |boundary| {
+            if boundary == Boundary::BeforeClearRemoval
+                && let Some(entered) = entered.take()
+            {
+                let _ = entered.send(());
+                resume
+                    .recv_timeout(Duration::from_secs(8))
+                    .map_err(std::io::Error::other)?;
+            }
+            Ok(())
+        }));
+
+        let launcher = Arc::new(FakeLauncher::default());
+        let runtime = supervisor(Arc::clone(&launcher));
+        runtime.install_recovery_store(Ok(store));
+        let tested = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            async move { runtime.acquire_for_test("a", LocalRequest::default()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), prepared)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(runtime.recovery_problem("a").is_some());
+        if abort {
+            tested.abort();
+            assert!(tested.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+        } else {
+            *lock(&launcher.exit_reason) = Some("synthetic backend exit".into());
+            release.send(()).unwrap();
+            let error = tested.await.unwrap().unwrap_err();
+            assert!(
+                error.contains("stopped while recovery was being verified"),
+                "{error}"
+            );
+        }
+
+        runtime.finish_recovery_writes().await;
+        assert!(runtime.recovery_problem("a").is_some());
+        assert_eq!(
+            RecoveryStore::open(data.path()).unwrap().records().get("a"),
+            Some(&RecoveryPause::DeviceLost),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_validation_error_fails_the_test_and_survives_restart() {
+    use super::super::recovery::RecoveryPause;
+    use super::super::recovery_store::{Boundary, SnapshotName};
+
+    let data = tempfile::tempdir().unwrap();
+    let mut store = RecoveryStore::open(data.path()).unwrap();
+    store.pause("a".into(), RecoveryPause::DeviceLost).unwrap();
+    store.boundary = Some(Box::new(|boundary| {
+        if boundary == Boundary::VerifyReplacement(SnapshotName::Paused) {
+            return Err(std::io::Error::other(
+                "synthetic post-replacement validation failure",
+            ));
+        }
+        Ok(())
+    }));
+
+    let launcher = Arc::new(FakeLauncher::default());
+    let runtime = supervisor(Arc::clone(&launcher));
+    runtime.install_recovery_store(Ok(store));
+    let error = runtime
+        .acquire_for_test("a", LocalRequest::default())
+        .await
+        .unwrap_err();
+    assert!(error.contains("could not be saved"), "{error}");
+    assert!(runtime.recovery_problem("a").is_some());
+    assert!(runtime.loaded().is_empty());
+    assert_eq!(launcher.running.load(Ordering::SeqCst), 0);
+    runtime.finish_recovery_writes().await;
+    assert_eq!(
+        RecoveryStore::open(data.path()).unwrap().records().get("a"),
+        Some(&RecoveryPause::DeviceLost),
+    );
+}
