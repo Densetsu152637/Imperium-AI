@@ -15,7 +15,7 @@ Steps
 | 5 | Usage-limit wait | Hit a limit | WaitLine in the conversation: "Model: <name>" with waiting time, buttons "Resume now", "Send anyway", and Stop/Resume as appropriate; badge "Paused" |
 | 6 | Set the policy | Footer/drawer "Session options" -> "Usage limits" -> select "When usage runs out" | Options: "Wait for the provider's reset", "Resume at a set time", "Retry every N minutes", "Stop and tell me"; fields for the time, "Retry every"/"Every" (minutes) and "Give up after" (hours); buttons "Save" (shows "Saving...") and "Revert" |
 | 7 | Resume now | In the WaitLine click "Resume now" | Retries immediately |
-| 8 | Budget stop | Budget with action Block is used up | Turn refuses with the budget message; WaitLine links the budget ("onBudget") |
+| 8 | Budget stop | Send with a used-up budget configured to ask or block | Ask shows the pending message with "Send anyway" and "Don't send". Block shows the budget refusal and returns the draft |
 | 9 | Subagent control | Agents panel row menu: "Open log", "Resume", "Cancel" | Row state changes; a subagent paused for a steering message shows "Paused for a steering message to the root agent. Resume it, message it to re-brief it, or cancel it." |
 
 Success criteria
@@ -30,6 +30,8 @@ Edge and error branches
 | 5 | Waiting forever | "Give up after" ends the wait; session shows Idle with failure notice |
 | 6 | Invalid time/number | Save disabled or inline error |
 | 6 | Another client changed the policy | `Revert` restores the saved value |
+| 8 | Cancel the send or the confirmed send fails | The message returns with its original attachments. If a newer draft occupies the composer, clear it or finish it first, then activate "Restore failed draft" |
+| 8 | More than one message awaits confirmation | Each question names its own pending message. Answering one leaves the others pending |
 | any | Shortcut rebound in Settings -> Keyboard | Tooltip shows the new keys; old keys do nothing |
 
 Accessibility per step
@@ -44,3 +46,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-26 APP-638 adds separate decisions and draft recovery in step 8.

@@ -26,6 +26,8 @@ Success criteria
 Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | Subagent failed | Row shows the failure and "Open log" explains |
+| 2 | Imperium Core disconnects in the subagent view | Send or Queue is disabled with the connection reason. The text and chips remain in the subagent's composer |
+| 2 | Message or follow-up refused | The failure toast appears and the draft stays with that subagent. If a newer draft is present, finish it or clear it, then use "Restore failed draft" |
 | 4 | `knowledge.enabled` false or `knowledge.max_per_session` reached | Keep refused with the list and a notice naming the setting |
 | 5 | Agent busy / timed out (`knowledge.default_timeout_s`) | Question shows pending then a timeout message |
 | 7 | No model call yet | "No model call yet." |
@@ -44,5 +46,6 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-26 APP-638 covers offline Queue and draft recovery in step 2.
 - 2026-12-22 UIX/5: an Agents row keeps its model, cost and task id in a second line where the panel has room and in a tooltip on hover and keyboard focus (no native title); a knowledge agent's topic is in that tooltip. In the agent view a paused subagent's Resume button reads "Working…" while its action runs, and Cancel in its menu gives the reason while disabled. Not yet walked.
 - 2026-12-22 UIX/5: steps 4 to 6: Keep and Ask show why they cannot run in words under their form (also the button's description); "Keep as knowledge" and Retire explain themselves in a tooltip on hover and keyboard focus, and the buttons say what they are doing while they work. Not yet walked.

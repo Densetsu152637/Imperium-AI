@@ -49,7 +49,7 @@ type Props = {
   /** Back to the root's transcript. */
   onBack: () => void;
   /** Messages the subagent: queued or steering while it runs, a follow-up once it has finished. */
-  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void;
+  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => Promise<boolean>;
   /** Edits, removes, or steers a message waiting for the subagent. */
   onChangeQueued: (id: string, change: QueueChange) => void;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
@@ -66,6 +66,7 @@ type Props = {
   /** Stops the session's work, from the subagent's status line. */
   onStop?: () => void;
   client?: DaemonClient | null;
+  offline: boolean;
   runtimeInstall?: RuntimeInstallJob | null;
   /** The latest `model.residency` move made for each local model, which the status line words. */
   residency?: Residency;
@@ -87,6 +88,7 @@ export function AgentView({
   onAsk,
   onStop,
   client = null,
+  offline,
   runtimeInstall = null,
   residency = {},
 }: Props) {
@@ -126,7 +128,7 @@ export function AgentView({
   });
   const send: Props["onSend"] = (text, mode, attachments) => {
     follow.resume();
-    onSend(text, mode, attachments);
+    return onSend(text, mode, attachments);
   };
 
   // Escape (outside a text field) goes back to the session.
@@ -267,6 +269,7 @@ export function AgentView({
         client={client}
         placeholder={agentComposerHint(task.title, task.status, settings.sendKey === "enter")}
         onSend={send}
+        offline={offline}
       />
 
       <footer className="session-footer" aria-label="Subagent status">

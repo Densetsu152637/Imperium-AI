@@ -13,14 +13,11 @@
 // (`/<skill> [arguments]`) is sent as an ordinary message, which the daemon expands, and always
 // queued, since it starts a turn of its own.
 
-import { Notice } from "@imperium/ui";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ArrowUp, ListPlus, Mic, Paperclip, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import type {
-  BuiltinCommand,
-  Attachment,
   SendMode,
   SessionAttachResult,
   SessionFile,
@@ -35,18 +32,16 @@ import {
   addMention,
   addUploading,
   baseName,
-  canSend as canSendAttachments,
   markFailed,
   markReady,
   pastedName,
   readBase64,
-  readyAttachments,
   removeChip,
   thumbnail,
 } from "../sessions/attachments";
 import { ComposerChips } from "../components/AttachmentChips";
 import { CommentList } from "../components/CommentList";
-import { composeWithComments, type ReviewComment } from "../sessions/comments";
+import type { ReviewComment } from "../sessions/comments";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
 import { SlashPicker, slashOptionId } from "../components/SlashPicker";
 import { IconButton } from "../components/IconButton";
@@ -55,13 +50,10 @@ import { insideTauri } from "../daemon/connection";
 import { useSettings } from "../settings/settings";
 import { kept } from "../sessions/keptDrafts";
 import { useKept } from "../sessions/useKept";
-import { activeMention, composeMessage, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";
+import { activeMention, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";
 import {
   activeSlash,
-  builtinOf,
   insertSlash,
-  parseSlash,
-  skillInvocation,
   slashOptions,
   type SlashOption,
 } from "../sessions/slash";
@@ -77,17 +69,9 @@ import {
   type PttEvent,
   type PttState,
 } from "../sessions/voice";
-import {
-  canSend as canSendComposer,
-  failedDraftsKey,
-  isEmptyDraft,
-  NO_CHIPS,
-  NO_FAILED_DRAFTS,
-  restoreFailedDraft,
-  retainFailedDraft,
-  sendKeyLabel,
-  shouldClearDraft,
-} from "./composerSend";
+import { failedDraftsKey, NO_CHIPS, NO_FAILED_DRAFTS, restoreFailedDraft, retainFailedDraft, sendKeyLabel } from "./composerSend";
+import { canSubmitComposer, submitComposer, type ComposerCommand, type ComposerSend } from "./composerDelivery";
+import { ComposerRecovery } from "./ComposerRecovery";
 import { sequence } from "../shared/cell.ts";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
@@ -101,15 +85,14 @@ type Props = {
   hidden: boolean;
   client: DaemonClient | null;
   placeholder: string;
-  /** Sends the message; a promise settling `false` says it failed (pending comments then stay). */
-  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void | Promise<boolean | void>;
+  onSend: ComposerSend;
   /** The session's pending comments on the assistant's replies, listed above the message box and sent with it. */
   comments?: readonly ReviewComment[];
   onRemoveComment?: (id: number) => void;
   /** The comments a send carried went through: drop them. */
   onCommentsSent?: (ids: number[]) => void;
   /** A slash command, with what followed it; without it (a subagent's view) it is an ordinary message. */
-  onCommand?: (command: BuiltinCommand, args: string) => Promise<boolean>;
+  onCommand?: ComposerCommand;
   /** Text to put in the message box (a message branched from, to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
   /** The daemon is unreachable: Send is disabled and says why. */
@@ -460,42 +443,24 @@ export function Composer({
 
   // ---- Sending ----
 
-  // Comments alone make a message, once nothing is still uploading.
-  const ready = canSendAttachments(draft, chips) || (comments.length > 0 && !chips.some((chip) => chip.state === "uploading"));
-  // While the agent works the composer stays open and sending always queues the message for
-  // after the turn; a queued message's Steer button moves it into the running turn. The one
-  // shortcut that steers directly is Ctrl+Shift+Enter.
-  const send = (mode: SendMode = "queue") => {
-    if (!canSendComposer(ready, offline)) return;
-    const slash = chips.length === 0 && comments.length === 0 ? parseSlash(draft) : null;
-    const sent = { text: draft, chips };
-    const result = slash && onCommand
-      ? onCommand(builtinOf(slash.command), slash.rest)
-      : sendMessage(mode);
-    setDraft("");
-    setChips([]);
-    const retain = () => retainFailedDraft(kept, draftKey, sent);
-    void Promise.resolve(result).then((ok) => {
-      if (!shouldClearDraft(ok)) retain();
-    }, retain);
-  };
-
-  const sendMessage = (mode: SendMode) => {
-    // A skill starts a turn of its own, so it is queued even when asked to steer.
-    const invokes = comments.length === 0 && skillInvocation(draft, skills ?? []) !== null;
-    const text = composeWithComments(comments, composeMessage(draft, chips));
-    const result = onSend(text, invokes ? "queue" : mode, readyAttachments(chips));
-    // The comments leave with the message once it went through; a failed send keeps them.
-    if (comments.length > 0) {
-      const ids = comments.map((comment) => comment.id);
-      void Promise.resolve(result).then((ok) => {
-        if (ok !== false) onCommentsSent?.(ids);
-      }, () => undefined);
-    }
-    return result;
-  };
-
-  const canRestore = isEmptyDraft({ text: draft, chips });
+  const currentDraft = { text: draft, chips };
+  const ready = canSubmitComposer(currentDraft, comments);
+  const send = (mode: SendMode = "queue") =>
+    submitComposer({
+      draft: currentDraft,
+      mode,
+      skills,
+      comments,
+      offline,
+      onSend,
+      onCommand,
+      onCommentsSent,
+      clear: () => {
+        setDraft("");
+        setChips([]);
+      },
+      retain: () => retainFailedDraft(kept, draftKey, currentDraft),
+    });
   const recording = ptt.phase === "recording";
   return (
     <div
@@ -534,26 +499,13 @@ export function Composer({
           )}
         </div>
       )}
-      {failedDrafts.length > 0 && (
-        <Notice
-          tone="warn"
-          title={failedDrafts.length === 1 ? "Failed draft saved" : `${failedDrafts.length} failed drafts saved`}
-          action={
-            <button
-              className="small"
-              type="button"
-              disabled={!canRestore}
-              onClick={() => {
-                if (restoreFailedDraft(kept, draftKey)) field.current?.focus();
-              }}
-            >
-              Restore failed draft
-            </button>
-          }
-        >
-          {!canRestore && "Send or clear your current draft to restore the failed draft."}
-        </Notice>
-      )}
+      <ComposerRecovery
+        count={failedDrafts.length}
+        draft={currentDraft}
+        onRestore={() => {
+          if (restoreFailedDraft(kept, draftKey)) field.current?.focus();
+        }}
+      />
       <CommentList comments={comments} onRemove={(id) => onRemoveComment?.(id)} />
       <ComposerChips
         chips={chips}

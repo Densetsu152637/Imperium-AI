@@ -7,7 +7,6 @@ import {
   NO_FAILED_DRAFTS,
   restoreFailedDraft,
   retainFailedDraft,
-  shouldClearDraft,
   type ComposerDraft,
 } from "../src/panels/composerSend.ts";
 import { createKeptStore } from "../src/sessions/keptDrafts.ts";
@@ -16,18 +15,6 @@ const firstDraft: ComposerDraft = {
   text: "hello",
   chips: [{ key: "one", name: "notes.txt", state: "ready" }],
 };
-
-test("shouldClearDraft should clear draft when send returns true", () => {
-  assert.equal(shouldClearDraft(true), true);
-});
-
-test("shouldClearDraft should preserve draft when send returns false", () => {
-  assert.equal(shouldClearDraft(false), false);
-});
-
-test("shouldClearDraft should clear draft when send returns undefined (pending)", () => {
-  assert.equal(shouldClearDraft(undefined), true);
-});
 
 test("canSend should allow sending when ready and online", () => {
   assert.equal(canSend(true, false), true);

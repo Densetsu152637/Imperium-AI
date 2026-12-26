@@ -9,8 +9,6 @@ import { Bot, Gauge, GitBranch, GitCompare, Play, SlidersHorizontal, Square, X }
 import { useEffect, useId, useMemo, useState } from "react";
 
 import type {
-  BuiltinCommand,
-  Attachment,
   BudgetStatus,
   LocalModelRow,
   ModelRow,
@@ -19,7 +17,6 @@ import type {
   ResumePolicy,
   RuntimeInfo,
   RuntimeInstallJob,
-  SendMode,
   SessionControlResult,
 } from "@imperium/protocol";
 
@@ -58,9 +55,11 @@ import {
 
 import { reasoningAvailable } from "../sessions/effort";
 import { sessionModeOf, type SessionMode } from "../sessions/sessionMode";
-import { Composer } from "./Composer";
-import { CommentLayer, useSessionComments } from "./CommentLayer";
-import { comments as commentStore } from "../sessions/comments";
+import { SessionComposer } from "./SessionComposer";
+import { CommentLayer } from "./CommentLayer";
+import { BudgetSendPrompts } from "./BudgetSendPrompts";
+import type { BudgetDecision } from "../app/sessions/sendAttempts";
+import type { ComposerCommand, ComposerSend } from "./composerDelivery";
 import { CompareForm } from "./ComparePanel";
 import { ContextBreakdownView } from "./ContextBreakdown";
 import { ModelSuggestionCard } from "./ModelSuggestionCard";
@@ -93,9 +92,9 @@ type Props = {
   session: SessionState;
   icons: ProjectIcons;
   /** Sends a message: `queue` starts a turn, or waits while one runs; `steer` joins the running turn. */
-  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void | Promise<boolean | void>;
+  onSend: ComposerSend;
   /** A slash command: has the daemon send its built-in prompt (`session.builtin`). */
-  onCommand?: (command: BuiltinCommand, args: string) => Promise<boolean>;
+  onCommand?: ComposerCommand;
   /** Edits, removes, or steers a queued message (`session.queue`). */
   onChangeQueued: (id: string, change: QueueChange) => void;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
@@ -139,7 +138,7 @@ type Props = {
   /** What the own tools of the session's harness can do, said on its permission requests. */
   toolEffects?: ToolEffects;
   /** Answers the status line's budget question: send the waiting message anyway, or drop it. */
-  onBudget?: (confirm: boolean) => void;
+  budgetPrompts?: readonly BudgetDecision[];
   /** Opens a subagent's log in this panel (from its line in the transcript). */
   onOpenAgent?: (agentId: string) => void;
   /** Branches the conversation at a history event (`session.branch`): a copy up to there, as a new session. */
@@ -190,7 +189,7 @@ export function SessionPanel({
   runtimeInstall = null,
   residency = {},
   toolEffects,
-  onBudget,
+  budgetPrompts = [],
   onOpenAgent,
   onBranch,
   onCompare,
@@ -221,11 +220,6 @@ export function SessionPanel({
     resetKey: sessionId,
   });
   const conversation = follow.ref;
-  const send: Props["onSend"] = (text, mode, attachments) => {
-    follow.resume();
-    return onSend(text, mode, attachments);
-  };
-  const pendingComments = useSessionComments(sessionId);
 
   // A search hit: after any scroll to the end, bring its entry into view and mark it briefly.
   useEffect(() => {
@@ -258,8 +252,7 @@ export function SessionPanel({
   const stopped = isStopped(session);
   const runningTasks = Object.values(session.tasks).filter((task) => task.status === "running").length;
   const stoppable = !archived && canStop(session, runningTasks);
-  // What the root agent waits on before its first output; the stopped banner says when it is
-  // stopped (only a budget question still shows then, since it is about a message not yet sent).
+  // The stopped banner takes the place of the running agent's wait.
   const described = archived
     ? null
     : describeWait({
@@ -274,7 +267,7 @@ export function SessionPanel({
         name: (id) => modelName(aliases, id),
       });
   const stopKeys = formatShortcut(bindingFor(settings.shortcuts, "session.stop"));
-  const wait = stopped && described?.action !== "budget" ? null : described;
+  const wait = stopped ? null : described;
   // The stop shortcut (Ctrl+. by default; Settings → Keyboard) stops a running session or resumes a stopped one.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -403,11 +396,11 @@ export function SessionPanel({
             onStop={stoppable || session.sent ? () => onStop(true) : undefined}
             onResume={() => onStop(false)}
             onResumeNow={onResumeNow}
-            onBudget={onBudget}
           />
         ) : (
           session.busy && <p className="working">Working…</p>
         )}
+        {!archived && <BudgetSendPrompts prompts={budgetPrompts} client={offline ? null : client} />}
       </div>
       <JumpToLatest follow={follow} />
       <CommentLayer sessionId={sessionId} container={conversation} />
@@ -520,20 +513,15 @@ export function SessionPanel({
         </section>
       )}
 
-      <Composer
-        sessionId={session.summary.session_id}
+      <SessionComposer
+        sessionId={sessionId}
         busy={session.busy}
         hidden={archived}
         client={client}
-        placeholder={composerHint(settings.sendKey === "enter", session.busy)}
-        onSend={send}
-        comments={pendingComments}
-        onRemoveComment={(id) => commentStore.remove(sessionId, id)}
-        onCommentsSent={(ids) => commentStore.drop(sessionId, ids)}
-        onCommand={onCommand && ((command, args) => {
-          follow.resume();
-          return onCommand(command, args);
-        })}
+        enterSends={settings.sendKey === "enter"}
+        onSend={onSend}
+        onCommand={onCommand}
+        onFollow={follow.resume}
         prefill={prefill}
         offline={offline}
       />
@@ -719,13 +707,4 @@ function BudgetMark({
       <span className="visually-hidden">of {shown.status.label}</span>
     </span>
   );
-}
-
-/** The composer's placeholder: what Enter does now, and how to steer while a turn runs. */
-function composerHint(enterSends: boolean, busy: boolean): string {
-  const key = enterSends ? "Enter" : "Ctrl+Enter";
-  const newline = enterSends ? "Shift+Enter" : "Enter";
-  return busy
-    ? `${key} queues for after this turn · Steer a queued message to send it now (or Ctrl+Shift+Enter)`
-    : `Message the agent (${key} to send, ${newline} for a new line)`;
 }
