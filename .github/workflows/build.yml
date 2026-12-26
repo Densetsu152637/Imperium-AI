@@ -161,6 +161,12 @@ jobs:
         if: matrix.id == 'windows-x64'
         shell: pwsh
         run: ./scripts/ci/test-installer-path.ps1 -Installer (Get-Item dist/*-setup.exe).FullName
+      - name: Test that the macOS app enables the CLI in a login shell
+        if: runner.os == 'macOS' && inputs.channel == 'bundle-check'
+        shell: bash
+        env:
+          TAURI_TARGET: ${{ matrix.tauri_target }}
+        run: bash scripts/ci/test-macos-cli-path.sh "target/$TAURI_TARGET/release/bundle/macos/Imperium.app"
       - name: Package CLI
         shell: bash
         env:

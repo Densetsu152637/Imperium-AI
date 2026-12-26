@@ -94,6 +94,35 @@ together with the `imperium-core` daemon and the `imperium` CLI; the app and eve
 exits once nothing uses it (`imperium daemon status` shows what does). The app keeps itself up to
 date (Settings → Updates chooses the main or experimental channel).
 
+### Enable the CLI on macOS
+
+Open the DMG and drag Imperium to Applications. To enable the `imperium` command for your macOS
+account, run **Install CLI** in Terminal and confirm the displayed app and profile paths:
+
+```sh
+/usr/bin/perl "/Applications/Imperium.app/Contents/Resources/cli/cli-path.pl" install "${ZDOTDIR:-$HOME}/.zlogin"
+```
+
+Open a new login shell and run `imperium --version`. The helper adds one marked block to the zsh
+login profile, after its existing PATH entries. An existing `imperium` command earlier on PATH
+keeps precedence. Updates at the same app location use the new bundled CLI automatically.
+
+For a different app location, use its absolute path in the command. For Bash login shells, use
+the first existing file among `$HOME/.bash_profile`, `$HOME/.bash_login` and `$HOME/.profile` as the
+last argument. Use `$HOME/.bash_profile` if all three are absent.
+
+Before moving the app or putting it in the Trash, run **Remove CLI** with the same profile and
+confirm the prompt:
+
+```sh
+/usr/bin/perl "/Applications/Imperium.app/Contents/Resources/cli/cli-path.pl" remove "${ZDOTDIR:-$HOME}/.zlogin"
+```
+
+If you already removed the app, its CLI directory is skipped in new shells. To clean up the
+profile, open the file and remove the block from `# >>> Imperium CLI >>>` through
+`# <<< Imperium CLI <<<`. The helper rejects symlinked profiles and edited or ambiguous blocks
+so you can review those changes yourself.
+
 ## Development
 
 ```bash
