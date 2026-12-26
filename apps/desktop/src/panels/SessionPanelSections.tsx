@@ -1,0 +1,192 @@
+import { Bot, GitBranch, Play, Square } from "lucide-react";
+import { ProjectIcon } from "../environments/projectIcons";
+import { Notice, ToolGroup } from "@imperium/ui";
+import { ProgramCard } from "./ProgramCard";
+import type { useFollowScroll } from "../sessions/useFollowScroll";
+import { WaitLine } from "../components/WaitLine";
+import { agentName, sessionTitle, type groupToolRuns, type describeWait } from "@imperium/client";
+import { BudgetSendPrompts } from "./BudgetSendPrompts";
+import { ModelSuggestionCard } from "./ModelSuggestionCard";
+import { StatusBadge } from "./StatusBadge";
+import { ToolFailureCounter } from "./ToolFailureCounter";
+import { startedByNote } from "../sessions/agents";
+import { branchNote } from "../sessions/branches";
+import { EntryView } from "./SessionEntries";
+import type { SessionPanelProps } from "./SessionPanel";
+
+type SessionHeaderProps = Pick<SessionPanelProps, "session" | "icons" | "onStop" | "onResumeNow"> & {
+  stoppable: boolean; stopped: boolean; stopKeys: string;
+};
+export function SessionHeader({ session, icons, onStop, onResumeNow, stoppable, stopped, stopKeys }: SessionHeaderProps) {
+  return (
+    <header className="session-top">
+      <div className="session-head">
+        <ProjectIcon choice={icons.iconFor(session.summary.project_dir)} />
+        <h3 className="session-title" title={sessionTitle(session)}>
+          {sessionTitle(session)}
+        </h3>
+        <StatusBadge session={session} />
+        <ToolFailureCounter session={session} />
+        {stoppable && (
+          <button
+            className="stop-session ghost danger"
+            onClick={() => onStop(true)}
+            title={`Stop: pause the agent and its subagents at their next safe point (${stopKeys})`}
+          >
+            <Square aria-hidden="true" /> Stop
+          </button>
+        )}
+        {stopped ? (
+          <button className="resume-now primary" onClick={() => onStop(false)} title={`Resume all work (${stopKeys})`}>
+            <Play aria-hidden="true" /> Resume
+          </button>
+        ) : (
+          session.status === "paused" && (
+            <button className="resume-now primary" onClick={onResumeNow}>
+              Resume now
+            </button>
+          )
+        )}
+      </div>
+    </header>
+  );
+}
+
+type SessionNotesProps = Pick<SessionPanelProps, "session" | "titleOf" | "onOpenSession" | "onViewComparison" | "onMerge"> & {
+  archived: boolean;
+};
+export function SessionNotes({ session, titleOf = () => null, onOpenSession, onViewComparison, onMerge, archived }: SessionNotesProps) {
+  return (
+    <>
+      {session.summary.isolation_notice && !archived && (
+        // The default tier fell back to policy: commands run with the user's own rights.
+        <Notice tone="warn" className="isolation-notice">
+          {session.summary.isolation_notice}
+        </Notice>
+      )}
+
+      {session.summary.branched_from && (
+        <p className="branch-note muted">
+          <GitBranch aria-hidden="true" />
+          <span>{branchNote(session.summary, titleOf)}</span>
+          {onOpenSession && (
+            <button type="button" className="link" onClick={() => onOpenSession(session.summary.branched_from!.session_id)}>
+              Open it
+            </button>
+          )}
+          {session.summary.comparison_id && onViewComparison && (
+            <button type="button" className="link" onClick={onViewComparison}>
+              Compare side by side
+            </button>
+          )}
+          {onMerge && !archived && session.summary.worktrees.length > 0 && (
+            <button type="button" className="link" onClick={onMerge} disabled={session.busy} title="Apply this branch's file changes to the session it was branched from">
+              Merge into source…
+            </button>
+          )}
+        </p>
+      )}
+
+      {session.summary.started_by && (
+        <p className="branch-note muted" title={startedByNote(session.summary.started_by)}>
+          <Bot aria-hidden="true" />
+          <span>{startedByNote(session.summary.started_by)}</span>
+        </p>
+      )}
+    </>
+  );
+}
+
+type SessionTranscriptProps = Pick<SessionPanelProps, "session" | "client" | "onSetModel" | "onRespond" | "onAlwaysAllow" | "onAnswer" | "onOpenAgent" | "onBranch" | "toolEffects" | "onStop" | "onResumeNow" | "budgetPrompts" | "offline"> & {
+  items: ReturnType<typeof groupToolRuns<SessionPanelProps["session"]["entries"][number]>>;
+  conversation: ReturnType<typeof useFollowScroll>["ref"];
+  rendered: boolean; archived: boolean; wait: ReturnType<typeof describeWait>; stoppable: boolean;
+};
+export function SessionTranscript({ session, client = null, onSetModel, onRespond, onAlwaysAllow, onAnswer,
+  onOpenAgent, onBranch, toolEffects, onStop, onResumeNow, budgetPrompts = [], offline, items, conversation,
+  rendered, archived, wait, stoppable }: SessionTranscriptProps) {
+  return (
+    <div className="conversation" aria-live="polite" ref={conversation}>
+      {items.map((item) =>
+        item.kind === "tools" ? (
+          <ToolGroup key={item.index} calls={item.calls} />
+        ) : item.kind === "program" ? (
+          <ProgramCard key={item.index} program={item.program} calls={item.calls} />
+        ) : item.entry.kind === "suggestion" ? (
+          <ModelSuggestionCard
+            key={item.index}
+            entry={item.entry}
+            sessionId={session.summary.session_id}
+            client={client}
+            onSetModel={(model) => onSetModel(model).catch(() => null)}
+          />
+        ) : (
+          <EntryView
+            key={item.index}
+            entry={item.entry}
+            rendered={rendered}
+            onRespond={onRespond}
+            onAlwaysAllow={onAlwaysAllow}
+            onAnswer={onAnswer}
+            onOpenAgent={onOpenAgent}
+            agentName={(id) => agentName(session, id)}
+            onBranch={archived ? undefined : onBranch}
+            capped={session.summary.capped === true}
+            toolEffects={toolEffects}
+          />
+        ),
+      )}
+      {session.sent && <div className="message user prose pending">{session.sent.text}</div>}
+      {wait ? (
+        <WaitLine
+          view={wait}
+          onStop={stoppable || session.sent ? () => onStop(true) : undefined}
+          onResume={() => onStop(false)}
+          onResumeNow={onResumeNow}
+        />
+      ) : (
+        session.busy && <p className="working">Working…</p>
+      )}
+      {!archived && <BudgetSendPrompts prompts={budgetPrompts} client={offline ? null : client} />}
+    </div>
+  );
+}
+
+type SessionNoticesProps = Pick<SessionPanelProps, "session" | "onUnarchive" | "onStop"> & {
+  archived: boolean; stopped: boolean;
+};
+export function SessionNotices({ session, onUnarchive, onStop, archived, stopped }: SessionNoticesProps) {
+  return (
+    <>
+      {archived && (
+        <div className="archived-note" role="status">
+          <span>This session is archived: it is not running and keeps its history. Unarchive it to continue.</span>
+          {onUnarchive && (
+            <button className="primary" onClick={onUnarchive}>
+              Unarchive
+            </button>
+          )}
+        </div>
+      )}
+
+      {session.summary.model === null && !archived && (
+        <p className="needs-model" role="status">
+          This session has no model yet. Pick one with the model selector under the message box (or set a default under
+          Settings → Models);
+          {session.status === "needs_model"
+            ? " your messages are waiting and run as soon as it has one."
+            : " messages you send wait until then."}
+        </p>
+      )}
+
+      {stopped && !archived && (
+        <div className="stopped-banner" role="status">
+          <span>Stopped. The agent and its subagents are paused where they were; messages you send wait in the queue.</span>
+          <button className="primary" onClick={() => onStop(false)}>
+            <Play aria-hidden="true" /> Resume
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
