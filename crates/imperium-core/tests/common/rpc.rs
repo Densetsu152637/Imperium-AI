@@ -82,17 +82,7 @@ pub(crate) async fn reply_message_30(
     params: Value,
 ) -> Result<Value, String> {
     let handled = request(connection, 1, method, params);
-    let response: Response = match (handled.response, handled.deferred) {
-        (Some(response), _) => response,
-        (None, Some(deferred)) => tokio::time::timeout(Duration::from_secs(30), deferred)
-            .await
-            .expect("a reply within 30 s"),
-        (None, None) => panic!("no reply to {method}"),
-    };
-    match response.outcome {
-        Outcome::Result(value) => Ok(value),
-        Outcome::Error(error) => Err(error.message),
-    }
+    reply_message(handled, method, 30, "a reply within 30 s").await
 }
 
 /// Call with id 1 and allow 60 seconds for a deferred reply, retaining RPC error messages.
@@ -102,14 +92,23 @@ pub(crate) async fn reply_message_60(
     params: Value,
 ) -> Result<Value, String> {
     let handled = request(connection, 1, method, params);
-    let Response { outcome, .. } = match (handled.response, handled.deferred) {
+    reply_message(handled, method, 60, "the reply arrives").await
+}
+
+async fn reply_message(
+    handled: Handled,
+    method: &str,
+    timeout_secs: u64,
+    timeout_message: &str,
+) -> Result<Value, String> {
+    let response = match (handled.response, handled.deferred) {
         (Some(response), _) => response,
-        (None, Some(deferred)) => tokio::time::timeout(Duration::from_secs(60), deferred)
+        (None, Some(deferred)) => tokio::time::timeout(Duration::from_secs(timeout_secs), deferred)
             .await
-            .expect("the reply arrives"),
+            .expect(timeout_message),
         (None, None) => panic!("no reply to {method}"),
     };
-    match outcome {
+    match response.outcome {
         Outcome::Result(value) => Ok(value),
         Outcome::Error(error) => Err(error.message),
     }
