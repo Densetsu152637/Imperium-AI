@@ -5,7 +5,9 @@ use std::os::fd::OwnedFd;
 use tokio::io::unix::AsyncFd;
 
 use super::*;
-use crate::process_identity::{Observation, retain_known};
+use crate::process_identity::{
+    Observation, fallback_exit_confirmed, retain_known, unmeasured_usage,
+};
 
 pub(crate) struct Monitor {
     pub(super) os: Arc<UnitOs>,
@@ -40,18 +42,22 @@ impl Monitor {
                 self.cgroup_limit(cgroup)
             }
             Kind::Fallback { pgid } => {
-                let pgid = *pgid;
-                let (tree, _) = self.members(pgid);
+                let tree = self.members(*pgid);
+                let has_polled_caps =
+                    caps.memory_bytes.is_some() || caps.processes.is_some() || caps.tasks.is_some();
+                if let Some(limit) = unmeasured_usage(tree.unresolved, has_polled_caps) {
+                    return Some(limit);
+                }
                 let mut memory = 0_u64;
-                for member in &tree {
+                for member in &tree.members {
                     match member.memory {
                         Some(bytes) => memory += bytes,
                         None if caps.memory_bytes.is_some() => return Some((Limit::Unmeasured, 0)),
                         None => {}
                     }
                 }
-                let processes = u32::try_from(tree.len()).unwrap_or(u32::MAX);
-                let tasks: u32 = tree.iter().map(|member| member.threads).sum();
+                let processes = u32::try_from(tree.members.len()).unwrap_or(u32::MAX);
+                let tasks: u32 = tree.members.iter().map(|member| member.threads).sum();
                 self.os.shared.sample(memory, processes, tasks);
                 if let Some(cap) = caps.memory_bytes.filter(|&cap| memory > cap) {
                     return Some((Limit::Memory, cap));
@@ -90,11 +96,10 @@ impl Monitor {
         (refused > 0).then(|| (Limit::Tasks, caps.tasks.map(u64::from).unwrap_or(0)))
     }
 
-    /// Readable members and whether the census can prove that none are left. A successfully
-    /// identified process stays tracked when a later poll cannot read it.
-    fn members(&mut self, pgid: i32) -> (Vec<Member>, bool) {
-        let (table, complete) = proc_census();
-        let verified = retain_known(&mut self.known, |pid| match table.get(&pid) {
+    /// A successfully identified process stays tracked when a later poll cannot read it.
+    fn members(&mut self, pgid: i32) -> TreeSample {
+        let (table, census_complete) = proc_census();
+        let retained = retain_known(&mut self.known, |pid| match table.get(&pid) {
             Some(stat) if stat.exited => Observation::Exited,
             Some(stat) => Observation::Running(stat.start),
             None if pid_absent(pid) => Observation::Exited,
@@ -105,12 +110,7 @@ impl Monitor {
         let leader_absent = leader.is_none() && pid_absent(pgid);
         let group_matches =
             leader_absent || leader.is_some_and(|stat| Some(stat.start) == self.leader_start);
-        let group_observed = if leader.is_some() {
-            self.leader_start.is_some()
-        } else {
-            leader_absent
-        };
-        let mut set: HashSet<i32> = verified.into_iter().collect();
+        let mut set: HashSet<i32> = retained.verified.into_iter().collect();
         if group_matches {
             set.extend(
                 table
@@ -146,8 +146,11 @@ impl Monitor {
             .collect::<Vec<_>>();
         self.known
             .extend(members.iter().map(|member| (member.pid, member.start)));
-        let can_confirm_empty = complete && group_observed && self.known.is_empty();
-        (members, can_confirm_empty)
+        TreeSample {
+            members,
+            census_complete,
+            unresolved: retained.unresolved,
+        }
     }
 
     pub(crate) async fn changed(&mut self) {
@@ -181,7 +184,7 @@ impl Monitor {
                     let _ = rustix::process::kill_process_group(group, Signal::KILL);
                 }
                 // And the members that left the group.
-                for member in self.members(pgid).0 {
+                for member in self.members(pgid).members {
                     kill_checked(member.pid, member.start);
                 }
             }
@@ -220,7 +223,22 @@ impl Monitor {
                     .and_then(|events| field(&events, "populated"))
                     == Some(0)
             }
-            Kind::Fallback { pgid } => self.members(*pgid).1,
+            Kind::Fallback { pgid } => {
+                let sample = self.members(*pgid);
+                fallback_exit_confirmed(
+                    sample.census_complete,
+                    &self.known,
+                    self.leader_start,
+                    || {
+                        let current_start = proc_stat(*pgid).map(|stat| stat.start);
+                        let group_absent = Pid::from_raw(*pgid).is_some_and(|group| {
+                            rustix::process::test_kill_process_group(group)
+                                == Err(rustix::io::Errno::SRCH)
+                        });
+                        (current_start, group_absent)
+                    },
+                )
+            }
         }
     }
 
@@ -241,11 +259,11 @@ impl Monitor {
                 // signalled through a pidfd whose start time still matches.
                 let pgid = *pgid;
                 for _ in 0..50 {
-                    let (members, _) = self.members(pgid);
+                    let sample = self.members(pgid);
                     if self.known.is_empty() {
                         break;
                     }
-                    for member in members {
+                    for member in sample.members {
                         kill_checked(member.pid, member.start);
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -267,6 +285,12 @@ fn kill_checked(pid: i32, start: u64) {
     if proc_stat(pid).is_some_and(|stat| stat.start == start) {
         let _ = rustix::process::pidfd_send_signal(&fd, Signal::KILL);
     }
+}
+
+struct TreeSample {
+    members: Vec<Member>,
+    census_complete: bool,
+    unresolved: bool,
 }
 
 struct Member {

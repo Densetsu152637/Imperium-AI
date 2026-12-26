@@ -3296,11 +3296,14 @@ and CAS sidecar caps (node 62/5) are resolved and reported pending their runtime
   placed at descriptors 3 and 4 after the unit's launcher. Windows attaches the real browser to
   its resource job before it resumes, with the same private pipe inheritance. Closing a browser
   retires its debugger and stops the tree immediately. Shutdown waits for cleanup, and a
-  throwaway profile stays on disk if the tree's exit cannot be confirmed. Every git and `gh` the
-  daemon runs (its own git in `safe_git`, checkpoints, merges, writer commits, reviews and pull
-  requests, and the GitHub crate's) runs in an `internal` unit (`limits.internal`) when the
-  daemon has caps; extension installs run in `command` units. These units have no session
-  aggregate (they belong to no session); they count against the total.
+  throwaway profile stays on disk if the tree's exit cannot be confirmed. If a polled cap
+  applies and the daemon cannot measure a known member, it reports `unmeasured` and attempts
+  to stop the unit. The Linux fallback checks that the original process group has cleared
+  before accepting an empty process census. Every git and `gh` the daemon runs (its own git in
+  `safe_git`, checkpoints, merges, writer commits, reviews and pull requests, and the GitHub
+  crate's) runs in an `internal` unit (`limits.internal`) when the daemon has caps. Extension
+  installs run in `command` units. These units count against the total and have no session
+  aggregate.
 - **The source test.** `crates/imperium-limits/tests/spawn_sites.rs` lists every file of the
   workspace that names a process API (`Command::new`, `process::Command`, an alias such as
   `Command as C`, `tokio::process`, `CreateProcess`, `openpty`, ...) in production code, with

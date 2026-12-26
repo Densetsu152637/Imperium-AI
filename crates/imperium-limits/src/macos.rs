@@ -31,7 +31,7 @@ use tokio::{
 
 use crate::{
     Caps, Class, Config, Limit, LimitError, Mechanism, Shared, UnitSpec, Usage,
-    process_identity::{Observation, retain_known},
+    process_identity::{Observation, retain_known, unmeasured_usage},
 };
 
 /// How often a unit's tree is polled.
@@ -242,9 +242,9 @@ impl Monitor {
     /// (one owned by another user, say) is still a member, with no start time: it is counted and
     /// its memory must be read, but it is not tracked across polls or signalled on its own, since
     /// a reused id could not be told from it.
-    fn members(&mut self) -> Vec<(i32, Option<u64>)> {
+    fn members(&mut self) -> TreeSample {
         let mut seeds = self.original_group();
-        seeds.extend(retain_known(&mut self.known, |pid| {
+        let retained = retain_known(&mut self.known, |pid| {
             if gone(pid) {
                 Observation::Exited
             } else if let Some(start) = started(pid) {
@@ -252,7 +252,9 @@ impl Monitor {
             } else {
                 Observation::Unreadable
             }
-        }));
+        });
+        let mut unresolved = retained.unresolved;
+        seeds.extend(retained.verified);
         let mut set: BTreeSet<i32> = seeds.iter().copied().collect();
         let mut queue = seeds;
         while let Some(parent) = queue.pop() {
@@ -269,9 +271,14 @@ impl Monitor {
             .into_iter()
             .filter_map(|pid| member(pid, started, gone))
             .filter(|(pid, start)| {
-                self.known
-                    .get(pid)
-                    .is_none_or(|known| start.is_none_or(|start| start == *known))
+                self.known.get(pid).is_none_or(|known| match start {
+                    Some(start) => start == known,
+                    None => {
+                        // A member verified for traversal can become unreadable before sampling.
+                        unresolved = true;
+                        true
+                    }
+                })
             })
             .collect();
         self.known.extend(
@@ -279,7 +286,10 @@ impl Monitor {
                 .iter()
                 .filter_map(|&(pid, start)| Some((pid, start?))),
         );
-        members
+        TreeSample {
+            members,
+            unresolved,
+        }
     }
 
     fn replaced_leader(&self) -> bool {
@@ -296,7 +306,7 @@ impl Monitor {
     }
 
     pub(crate) fn confirmed_empty(&mut self) -> bool {
-        if !self.members().is_empty() || !self.known.is_empty() {
+        if !self.members().members.is_empty() || !self.known.is_empty() {
             return false;
         }
         if self.replaced_leader() {
@@ -312,8 +322,13 @@ impl Monitor {
     }
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
-        let members = self.members();
+        let sample = self.members();
         let caps = self.os.caps();
+        let has_polled_caps = caps.memory_bytes.is_some() || caps.processes.is_some();
+        if let Some(limit) = unmeasured_usage(sample.unresolved, has_polled_caps) {
+            return Some(limit);
+        }
+        let members = sample.members;
         let Some(memory) = total_memory(&members, caps.memory_bytes.is_some(), footprint, gone)
         else {
             return Some((Limit::Unmeasured, 0));
@@ -337,7 +352,7 @@ impl Monitor {
     /// unreaped, so the group id is still its own; each other member is signalled only while its
     /// start time still matches.
     pub(crate) fn kill(&mut self) {
-        let members = self.members();
+        let members = self.members().members;
         for signal in [Signal::STOP, Signal::KILL] {
             if let Some(pgid) = Pid::from_raw(self.os.pgid) {
                 let _ = rustix::process::kill_process_group(pgid, signal);
@@ -362,7 +377,7 @@ impl Monitor {
     /// poll's count (which still included it) is otherwise never replaced, and a command that
     /// left nothing would be reported as leaving a process behind.
     pub(crate) fn alive(&mut self) -> bool {
-        let members = self.members();
+        let members = self.members().members;
         let count = u32::try_from(members.len()).unwrap_or(u32::MAX);
         self.os
             .shared
@@ -377,7 +392,7 @@ impl Monitor {
     /// start time prevent exit confirmation. The reaped leader's numeric id is never signalled.
     pub(crate) async fn kill_remaining(&mut self) {
         for _ in 0..50 {
-            let members = self.members();
+            let members = self.members().members;
             if members.is_empty() && self.known.is_empty() {
                 break;
             }
@@ -389,6 +404,11 @@ impl Monitor {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+struct TreeSample {
+    members: Vec<(i32, Option<u64>)>,
+    unresolved: bool,
 }
 
 fn signal_checked(pid: i32, start: u64, signal: Signal) {
