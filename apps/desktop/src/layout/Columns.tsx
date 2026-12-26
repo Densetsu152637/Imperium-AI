@@ -33,6 +33,7 @@ import { ledCell } from "./led.ts";
 import { SheetBar } from "./Sheet";
 import { scrollStopProps, useScrollStop } from "./scrollStop";
 import { panelMenuEntries } from "./panelMenu";
+import { useRestingPanelEdge } from "./restingPanelEdge.ts";
 import { startSplitDrag } from "./stackDrag.ts";
 import { getLayout, updateLayout } from "./state";
 
@@ -71,8 +72,17 @@ function loadSizes(key: string, count: number): number[] {
   return saved?.length === count ? saved : Array(count).fill(1 / count);
 }
 
-function saveSizes(key: string, sizes: number[]): void {
-  updateLayout({ sizes: { ...getLayout().sizes, [key]: sizes } });
+function saveSizes(key: string, sizes: number[], scrollRoom?: number): void {
+  const layout = getLayout();
+  const patch = { sizes: { ...layout.sizes, [key]: sizes } };
+  if (scrollRoom === undefined) {
+    updateLayout(patch);
+    return;
+  }
+  const stackScrollRooms = { ...layout.stackScrollRooms };
+  if (scrollRoom > 0) stackScrollRooms[key] = scrollRoom;
+  else delete stackScrollRooms[key];
+  updateLayout({ ...patch, stackScrollRooms });
 }
 
 /** Splits space between children along one axis, with draggable dividers between them. */
@@ -108,12 +118,17 @@ function Split({
   const [sizes, setSizes] = useState(() =>
     initial && !getLayout().sizes[storageKey] ? initial : loadSizes(storageKey, children.length),
   );
+  const [scrollRoom, setScrollRoom] = useState(() => {
+    const saved = getLayout();
+    const room = saved.stackScrollRooms?.[storageKey];
+    return axis === "column" && saved.sizes[storageKey]?.length === children.length && typeof room === "number" && Number.isFinite(room) && room > 0 ? room : 0;
+  });
   // Panels added or removed after the first render (mods load later) start from equal (or
   // remembered) sizes for the new count, so no panel is left without room.
   if (sizes.length !== children.length) {
     setSizes(loadSizes(storageKey, children.length));
+    if (scrollRoom) setScrollRoom(0);
   }
-  const [scrollRoom, setScrollRoom] = useState(0);
   const container = useRef<HTMLDivElement>(null);
   const gone = (index: number) => away?.[index] ?? false;
   const folded = (index: number) => (collapsed?.[index] ?? false) || gone(index);
@@ -138,7 +153,7 @@ function Split({
     startSplitDrag({ element, axis, sizes, folded, pair, event, update: (next, scrollRoom) => {
       setScrollRoom(scrollRoom);
       setSizes(next);
-      saveSizes(storageKey, next);
+      saveSizes(storageKey, next, axis === "column" ? scrollRoom : undefined);
     } });
   };
 
@@ -240,6 +255,7 @@ function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Ed
   // A body that clips its content is a Tab stop named by the panel's title, so the keyboard can scroll it.
   const body = useRef<HTMLDivElement>(null);
   const scrollStop = useScrollStop(body, !collapsed && !edit);
+  useRestingPanelEdge(body, !collapsed && !edit && !panel.span);
   // Folding moves the panels below, so it is not a cross-fade of the window (that shows them
   // twice): the panels move at once and a body the user just unfolded fades in.
   const [unfolded, setUnfolded] = useState(false);

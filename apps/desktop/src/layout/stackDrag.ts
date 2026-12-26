@@ -68,6 +68,10 @@ type SplitDrag = {
   update: (next: number[], scrollRoom: number) => void;
 };
 
+/**
+ * Captures the divider's pointer and follows its moves through release or cancellation.
+ * Calls `update` with the accepted sizes and any overflow capacity the stack must retain.
+ */
 export function startSplitDrag({ element, axis, sizes, folded, pair, event, update }: SplitDrag): void {
   const [before, after] = pair;
   const stack = axis === "column" ? stackDrag(element, sizes, folded, pair) : null;

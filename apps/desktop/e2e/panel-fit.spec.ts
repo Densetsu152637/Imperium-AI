@@ -96,11 +96,12 @@ async function expectWholeAtEverySize(page: Page, compactStates = false): Promis
       const bodies = await page.locator(OPEN_BODIES).all();
       expect(bodies.length, "open panels in the visible rails").toBeGreaterThanOrEqual(9);
       for (const body of bodies) {
+        await body.evaluate((element) => { element.scrollTop = 0; });
         const id = await body.getAttribute("id");
         await revealBody(body);
         await expect.poll(async () => (await panelFit(body)).whole, `${width}x${height}: ${id} has a complete line or control`).toBe(true);
-        if (compactStates && await body.locator(":scope > .empty-state, :scope > * > .empty-state").count()) {
-          await expect.poll(async () => (await panelFit(body)).cuts, `${width}x${height}: ${id} compact state`).toEqual([]);
+        if (!compactStates || await body.locator(":scope > .empty-state, :scope > * > .empty-state").count()) {
+          await expect.poll(async () => (await panelFit(body)).cuts, `${width}x${height}: ${id} has no clipped lines or controls`).toEqual([]);
         }
       }
       if (!compactStates) {
@@ -151,6 +152,33 @@ test("keyboard focus brings Preview into view in the overflowing rail", async ({
   const show = preview.getByRole("button", { name: "Show", exact: true });
   await expect(show).toBeFocused();
   await expect(show).toBeInViewport({ ratio: 1 });
+});
+
+test("an overflowing stack keeps its divider resize after reload", async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 700 });
+  await openApp(page);
+  const panel = page.locator('.rail .panel[data-panel="agents"]');
+  const cell = panel.locator("xpath=..");
+  const rail = cell.locator("xpath=..");
+  await expect.poll(() => rail.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeGreaterThan(0);
+  const height = () => panel.evaluate((element) => element.getBoundingClientRect().height);
+  const before = await height();
+  const divider = cell.locator(":scope > .divider-column");
+  const box = (await divider.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 20, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(async () => Math.abs((await height()) - before - 20)).toBeLessThan(1);
+  const resized = await height();
+  await expect.poll(() => page.evaluate(() => {
+    const raw = sessionStorage.getItem("__store.layout");
+    return raw ? Object.values<number>(JSON.parse(raw).stackScrollRooms ?? {}).some((room) => room > 0) : false;
+  })).toBe(true);
+  await page.reload();
+  await expect.poll(async () => Math.abs((await height()) - resized)).toBeLessThan(1);
 });
 
 test("Preview's address bar is one row and Usage's empty line a title and a hint, whole at 860 px", async ({ page }) => {
@@ -245,4 +273,20 @@ test("populated panels expose whole content at every window size", async ({ page
   await expect(page.locator('.rail .panel[data-panel="usage"]').getByRole("meter", { name: budget.name })).toBeAttached();
   await expect(page.locator('.rail .panel[data-panel="resources"]').getByRole("meter", { name: "CPU" })).toBeAttached();
   await expectWholeAtEverySize(page);
+
+  // Inject a deliberately split control into the populated Resources body. A complete CPU meter
+  // above it still satisfies the positive check, so the independent cuts check must reject it.
+  const resources = page.locator("#panel-body-resources");
+  await revealBody(resources);
+  await resources.evaluate((element) => {
+    element.focus();
+    const probe = document.createElement("button");
+    probe.textContent = "Clipped resource control";
+    Object.assign(probe.style, { position: "absolute", top: "calc(100% - 12px)", left: "8px", height: "24px" });
+    element.append(probe);
+  });
+  await expect(resources).toBeFocused();
+  const clipped = await panelFit(resources);
+  expect(clipped.whole).toBe(true);
+  expect(clipped.cuts).toContain("Clipped resource control");
 });
