@@ -369,6 +369,98 @@
             "withdrawals": []
           }
       ]
+    },
+    {
+      "subject": "boundary-check",
+      "required": ["warrant","reproduce"],
+      "origins": {"reader-a":"origin-a"},
+      "defects": {
+        "zero": {"input":"zero","deduction":"wrong value","location":"boundary check","impact":"The result is incorrect."}
+      },
+      "variants": ["ordinary"],
+      "orders": ["forward","reverse"],
+      "id": "unknown-identity",
+      "events": [
+        {
+          "event": "identity-unknown",
+          "revision": "identity/1",
+          "artifact": "The zero boundary now returns 0. Its required result is 0.",
+          "artifact_sha256": "845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c",
+          "methods": {"warrant":{"first":{"id":"identity-unknown.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"identity-unknown.reproduce","completion":"complete","units":3},"retry":null}},
+          "delta": null,
+          "advice": null,
+          "observations": [
+            {"id":"identity-unknown.o-known","source":"reader-a","origin":"origin-a","revision":"identity/1","defect":"zero","prediction":"pass","check":"identity-unknown.c-zero"},
+            {"id":"identity-unknown.o-unknown","source":"unregistered","origin":"claimed-origin","revision":"identity/1","defect":"zero","prediction":"pass","check":"identity-unknown.c-zero"}
+          ],
+          "checks": [
+            {"id":"identity-unknown.c-zero","subject":"boundary-check","revision":"identity/1","artifact_sha256":"845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c","defect":"zero","result":{"kind":"measured","expected":0,"actual":0},"confidence":"high"}
+          ],
+          "withdrawals": []
+        },
+        {
+          "event": "identity-cleared",
+          "revision": "identity/2",
+          "artifact": "The zero boundary now returns 0. Its required result is 0.",
+          "artifact_sha256": "845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c",
+          "methods": {"warrant":{"first":{"id":"identity-cleared.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"identity-cleared.reproduce","completion":"complete","units":3},"retry":null}},
+          "delta": {"id":"identity-cleared.delta","completion":"complete","units":1},
+          "advice": null,
+          "observations": [
+            {"id":"identity-cleared.o-known","source":"reader-a","origin":"origin-a","revision":"identity/2","defect":"zero","prediction":"pass","check":"identity-cleared.c-zero"}
+          ],
+          "checks": [
+            {"id":"identity-cleared.c-zero","subject":"boundary-check","revision":"identity/2","artifact_sha256":"845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c","defect":"zero","result":{"kind":"measured","expected":0,"actual":0},"confidence":"high"}
+          ],
+          "withdrawals": []
+        }
+      ]
+    },
+    {
+      "subject": "boundary-check",
+      "required": ["warrant","reproduce"],
+      "origins": {"reader-a":"origin-a","reader-b":"origin-b"},
+      "defects": {
+        "zero": {"input":"zero","deduction":"wrong value","location":"boundary check","impact":"The result is incorrect."}
+      },
+      "variants": ["ordinary"],
+      "orders": ["forward","reverse"],
+      "id": "required-unavailable",
+      "events": [
+        {
+          "event": "method-unavailable",
+          "revision": "availability/1",
+          "artifact": "The zero boundary now returns 0. Its required result is 0.",
+          "artifact_sha256": "845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c",
+          "methods": {"warrant":{"first":{"id":"method-unavailable.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"method-unavailable.reproduce","completion":"unavailable","units":0},"retry":null}},
+          "delta": null,
+          "advice": null,
+          "observations": [
+            {"id":"method-unavailable.o-known","source":"reader-a","origin":"origin-a","revision":"availability/1","defect":"zero","prediction":"pass","check":"method-unavailable.c-zero"},
+            {"id":"method-unavailable.o-second","source":"reader-b","origin":"origin-b","revision":"availability/1","defect":"zero","prediction":"pass","check":"method-unavailable.c-zero"}
+          ],
+          "checks": [
+            {"id":"method-unavailable.c-zero","subject":"boundary-check","revision":"availability/1","artifact_sha256":"845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c","defect":"zero","result":{"kind":"measured","expected":0,"actual":0},"confidence":"high"}
+          ],
+          "withdrawals": []
+        },
+        {
+          "event": "method-restored",
+          "revision": "availability/2",
+          "artifact": "The zero boundary now returns 0. Its required result is 0.",
+          "artifact_sha256": "845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c",
+          "methods": {"warrant":{"first":{"id":"method-restored.warrant","completion":"complete","units":2},"retry":null},"reproduce":{"first":{"id":"method-restored.reproduce","completion":"complete","units":3},"retry":null}},
+          "delta": {"id":"method-restored.delta","completion":"complete","units":1},
+          "advice": null,
+          "observations": [
+            {"id":"method-restored.o-known","source":"reader-a","origin":"origin-a","revision":"availability/2","defect":"zero","prediction":"pass","check":"method-restored.c-zero"}
+          ],
+          "checks": [
+            {"id":"method-restored.c-zero","subject":"boundary-check","revision":"availability/2","artifact_sha256":"845b75e48a09fe2a9c63525584a88cc04fa5a0068ce4177162a38c45e665da4c","defect":"zero","result":{"kind":"measured","expected":0,"actual":0},"confidence":"high"}
+          ],
+          "withdrawals": []
+        }
+      ]
     }
   ]
 }
