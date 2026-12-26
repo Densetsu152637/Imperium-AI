@@ -403,7 +403,6 @@ async fn offered_tools(
     id: &str,
     requests: &Arc<std::sync::Mutex<Vec<Value>>>,
 ) -> Vec<String> {
-    use imperium_protocol::session::SessionEvent;
     requests.lock().unwrap().clear();
     let session = state.session(id).expect("the session runs");
     common::events::finish_turn(&session, "hello").await;
@@ -707,7 +706,6 @@ async fn a_harness_session_with_a_secret_store_has_no_memory_only_notice() {
 /// from its tape: the same reply and no model call, refused once the package has changed.
 #[tokio::test]
 async fn a_recorded_harness_turn_is_replayed_with_no_model_call() {
-    use imperium_protocol::session::SessionEvent;
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let url = recording_model(Arc::clone(&requests)).await;
     let home = tempfile::tempdir().unwrap();

@@ -80,7 +80,9 @@ async fn a_session_uses_every_folder_of_its_environment_and_nothing_else() {
     assert_eq!(listed["sessions"][0]["environment_id"], env_id.as_str());
 
     let session = state.session(&session_id).unwrap();
-    let results = common::events::tool_results(&session, "read both").await;
+    let mut events = session.subscribe();
+    session.send("read both".into()).unwrap();
+    let results = common::events::collect_tool_results(&mut events).await;
     assert_eq!(results.len(), 2, "{results:?}");
     assert!(
         results[0].0 && results[0].1.contains("kept in the second folder"),

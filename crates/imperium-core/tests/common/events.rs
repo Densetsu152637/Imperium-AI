@@ -4,11 +4,19 @@ use std::time::Duration;
 use imperium_core::DaemonState;
 use imperium_engine::Session;
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent};
+use tokio::sync::broadcast;
 
 /// Send a prompt and collect every tool result until the turn finishes.
 pub(crate) async fn tool_results(session: &Session, prompt: &str) -> Vec<(bool, String)> {
     let mut events = session.subscribe();
     session.send(prompt.into()).unwrap();
+    collect_tool_results(&mut events).await
+}
+
+/// Collect tool results from a subscribed turn without taking ownership of the subscription.
+pub(crate) async fn collect_tool_results(
+    events: &mut broadcast::Receiver<AgentEvent>,
+) -> Vec<(bool, String)> {
     let mut results = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {

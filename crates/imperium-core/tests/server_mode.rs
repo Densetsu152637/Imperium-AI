@@ -12,7 +12,6 @@ use common::rpc::result;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use imperium_config::{Config, Layer, Paths, Settings, Source};
 use imperium_core::{Connection, DaemonState};
@@ -431,6 +430,7 @@ async fn without_server_mode_the_calls_are_judged_as_before() {
 #[test]
 fn sigterm_runs_the_shutdown_and_removes_the_endpoint_and_the_socket() {
     use std::process::{Command, Stdio};
+    use std::time::Duration;
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path());
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_imperium-core"))
