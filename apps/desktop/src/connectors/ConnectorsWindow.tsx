@@ -5,29 +5,15 @@
 // the user's own connectors.json), not from this file.
 
 import { Plug, Search, X } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CatalogServer, ConfigSetResult, McpCatalogResult, McpListResult, McpLoginResult, McpLogoutResult, McpRemoveResult, McpSaveResult, McpServerInfo, McpStatus, PluginInfo } from "@imperium/protocol";
+import { useEffect, useId, useRef, useState } from "react";
+import type { McpServerInfo } from "@imperium/protocol";
+import type { DaemonClient } from "@imperium/client";
+import { Notice } from "@imperium/ui";
 import { Dialog } from "../components/Dialog";
 import { IconButton } from "../components/IconButton";
-import { EmptyState, Notice } from "@imperium/ui";
 import { Tabs, tabPanelProps } from "../components/Tabs";
-import type { DaemonClient } from "@imperium/client";
-import { readConnectorInventory, userCaller } from "../daemon/userCall";
-import { inventoryRequests } from "./inventory";
-import { AgentFilesView } from "../agentFiles/AgentFilesView";
-import { openExternal } from "../shared/openExternal";
-import { message } from "./common";
-import { BrowseView } from "./BrowseView";
-import { InstalledView } from "./InstalledView";
-import { AddForm } from "./AddForm";
-import { CustomForm } from "./CustomForm";
-
-type Tab = "installed" | "browse" | "agents";
-
-type View =
-  | { kind: "list" }
-  | { kind: "add"; entry: CatalogServer }
-  | { kind: "custom"; editing: McpServerInfo | null };
+import { ConnectorContent, type Tab, type View } from "./ConnectorContent";
+import { useConnectorActions, useConnectorInventory } from "./useConnectorInventory";
 
 export function ConnectorsWindow({
   client,
@@ -48,21 +34,10 @@ export function ConnectorsWindow({
   const [view, setView] = useState<View>({ kind: "list" });
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string | null>(null);
-  const [inventory, setInventory] = useState<{ client: DaemonClient; value: McpListResult } | null>(null);
-  const [requests] = useState(inventoryRequests);
-  const installed = inventory && inventory.client === client ? inventory.value : null;
-  const setInstalled = (update: (current: McpListResult | null) => McpListResult | null) =>
-    setInventory((current) => {
-      if (!current || current.client !== client) return current;
-      const value = update(current.value);
-      return value ? { client: current.client, value } : null;
-    });
-  const [catalog, setCatalog] = useState<McpCatalogResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [testing, setTesting] = useState<Set<string>>(new Set());
-  const [restartNeeded, setRestartNeeded] = useState(false);
-  // The address of a sign-in under way, kept on screen so it can be reopened or copied.
-  const [signInAddress, setSignInAddress] = useState<{ name: string; url: string } | null>(null);
+  const inventory = useConnectorInventory(client);
+  const actions = useConnectorActions(client, inventory);
+  const { installed, error, setError } = inventory;
+  const { replaceServer, restartNeeded, test } = actions;
   const idBase = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -71,131 +46,11 @@ export function ConnectorsWindow({
     bodyRef.current?.parentElement?.scrollTo({ top: 0 });
   }, [tab, view.kind]);
 
-  const refresh = useCallback(async () => {
-    if (!client) return;
-    await requests.refresh(
-      () => readConnectorInventory(client),
-      (value) => setInventory({ client, value }),
-      (failure) => setError(message(failure)),
-    );
-  }, [client, requests]);
-
-  useEffect(() => {
-    if (!client) return;
-    let active = true;
-    void refresh();
-    client.call<McpCatalogResult>("mcp.catalog").then(
-      (value) => { if (active) setCatalog(value); },
-      (failure: unknown) => { if (active) setError(message(failure)); },
-    );
-    return () => {
-      active = false;
-      requests.retire();
-    };
-  }, [client, refresh, requests]);
-
-  // While a sign-in waits for the browser, look again every couple of seconds.
-  const signingIn = installed?.servers.some((s) => s.status.sign_in === "signing_in") ?? false;
-  useEffect(() => {
-    if (!signingIn) return;
-    const timer = window.setInterval(() => void refresh(), 2000);
-    return () => window.clearInterval(timer);
-  }, [signingIn, refresh]);
-
   // Escape steps back from a form; from the list the dialog's own Escape closes the window.
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape" && view.kind !== "list") {
       event.preventDefault();
       setView({ kind: "list" });
-    }
-  };
-
-  const replaceServer = (server: McpServerInfo) =>
-    setInstalled((current) =>
-      current && {
-        ...current,
-        servers: [...current.servers.filter((s) => s.name !== server.name), server].sort((a, b) => a.name.localeCompare(b.name)),
-      },
-    );
-
-  const test = async (name: string) => {
-    if (!client) return;
-    setTesting((all) => new Set(all).add(name));
-    try {
-      const status = await userCaller.call<McpStatus>("mcp.test", { name });
-      setInstalled(
-        (current) =>
-          current && { ...current, servers: current.servers.map((s) => (s.name === name ? { ...s, status } : s)) },
-      );
-    } catch (failure) {
-      setError(message(failure));
-    } finally {
-      setTesting((all) => {
-        const next = new Set(all);
-        next.delete(name);
-        return next;
-      });
-    }
-  };
-
-  /** Starts an OAuth sign-in and opens the address in the user's own browser. */
-  const signIn = async (name: string) => {
-    if (!client) return;
-    try {
-      const { authorization_url } = await userCaller.call<McpLoginResult>("mcp.login", { name });
-      setSignInAddress({ name, url: authorization_url });
-      await refresh();
-      await openExternal(authorization_url);
-    } catch (failure) {
-      setError(message(failure));
-    }
-  };
-
-  const signOut = async (name: string) => {
-    if (!client) return;
-    try {
-      await userCaller.call<McpLogoutResult>("mcp.logout", { name });
-      setSignInAddress((current) => (current?.name === name ? null : current));
-      await refresh();
-    } catch (failure) {
-      setError(message(failure));
-    }
-  };
-
-  const setEnabled = async (name: string, enabled: boolean) => {
-    if (!client) return;
-    try {
-      replaceServer((await userCaller.call<McpSaveResult>("mcp.set_enabled", { name, enabled })).server);
-    } catch (failure) {
-      setError(message(failure));
-    }
-  };
-
-  const remove = async (name: string, forgetSecrets: boolean) => {
-    if (!client) return;
-    try {
-      await userCaller.call<McpRemoveResult>("mcp.remove", { name, forget_secrets: forgetSecrets });
-      setInstalled((current) => current && { ...current, servers: current.servers.filter((s) => s.name !== name) });
-    } catch (failure) {
-      setError(message(failure));
-    }
-  };
-
-  const setPluginEnabled = async (plugin: PluginInfo, enabled: boolean) => {
-    if (!client || !installed) return;
-    const disabled = installed.plugins.filter((p) => (p.name === plugin.name ? !enabled : !p.enabled)).map((p) => p.name);
-    try {
-      const result = await userCaller.call<ConfigSetResult>("config.set", {
-        key: "extensions.disabled_plugins",
-        value: disabled.length > 0 ? disabled : null,
-      });
-      if (result.restart) setRestartNeeded(true);
-      setInstalled(
-        (current) =>
-          current && { ...current, plugins: current.plugins.map((p) => (p.name === plugin.name ? { ...p, enabled } : p)) },
-      );
-    } catch (failure) {
-      setError(message(failure));
     }
   };
 
@@ -207,106 +62,7 @@ export function ConnectorsWindow({
     if (server.config.enabled) void test(server.name);
   };
 
-  const entries = catalog?.entries ?? [];
-  const byId = useMemo(() => new Map(entries.map((entry) => [entry.id, entry])), [entries]);
-  const added = useMemo(
-    () => new Set((installed?.servers ?? []).flatMap((server) => (server.config.catalog ? [server.config.catalog] : []))),
-    [installed],
-  );
-
-  let body: ReactNode;
-  if (!client) {
-    body = <EmptyState icon={Plug} title="Not connected" body="Connect to Imperium Core to manage connectors." />;
-  } else if (view.kind === "add") {
-    body = (
-      <AddForm
-        entry={view.entry}
-        taken={new Set(installed?.servers.map((s) => s.name))}
-        onBack={() => setView({ kind: "list" })}
-        onSaved={saved}
-      />
-    );
-  } else if (view.kind === "custom") {
-    body = (
-      <CustomForm
-        editing={view.editing}
-        taken={new Set(installed?.servers.map((s) => s.name))}
-        onBack={() => setView({ kind: "list" })}
-        onSaved={saved}
-      />
-    );
-  } else if (tab === "agents") {
-    body = <AgentFilesView client={client} environment={environment} query={query} />;
-  } else if (tab === "browse") {
-    body = (
-      <BrowseView
-        entries={entries}
-        query={query}
-        category={category}
-        onCategory={setCategory}
-        added={added}
-        onAdd={(entry) => setView({ kind: "add", entry })}
-        onCustom={() => setView({ kind: "custom", editing: null })}
-        loading={!catalog}
-        problems={catalog?.problems ?? []}
-        overrideFile={catalog?.override_file ?? null}
-      />
-    );
-  } else {
-    body = (
-      <InstalledView
-        installed={installed}
-        query={query}
-        byId={byId}
-        testing={testing}
-        onTest={test}
-        onSignIn={signIn}
-        onSignOut={signOut}
-        signInAddress={signInAddress}
-        onDismissSignIn={() => setSignInAddress(null)}
-        onEnable={setEnabled}
-        onRemove={remove}
-        onConfigure={(server) => setView({ kind: "custom", editing: server })}
-        onBrowse={() => setTab("browse")}
-        onCustom={() => setView({ kind: "custom", editing: null })}
-        onPluginEnable={setPluginEnabled}
-        onManagePlugins={onManagePlugins}
-      />
-    );
-  }
-
   const installedCount = installed ? installed.servers.length + installed.plugins.length : null;
-
-  const toolbar = (
-    <div className="connectors-toolbar">
-      <Tabs
-        label="Connector views"
-        idBase={idBase}
-        value={tab}
-        onChange={(id) => {
-          setTab(id as Tab);
-          setView({ kind: "list" });
-        }}
-        items={[
-          { id: "installed", label: "Installed", badge: installedCount ?? undefined },
-          { id: "browse", label: "Browse" },
-          { id: "agents", label: "Agents" },
-        ]}
-      />
-      <label className="search-field">
-        <Search aria-hidden="true" />
-        <input
-          type="search"
-          placeholder={tab === "browse" ? "Search the directory" : tab === "agents" ? "Search agent files" : "Search installed"}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          aria-label="Search connectors"
-          autoFocus
-        />
-      </label>
-    </div>
-  );
-
   return (
     <Dialog
       label="Connectors"
@@ -325,13 +81,73 @@ export function ConnectorsWindow({
               {error}
             </Notice>
           )}
-          {toolbar}
+          <ConnectorToolbar
+            tab={tab}
+            query={query}
+            idBase={idBase}
+            installedCount={installedCount}
+            onTab={(selected) => {
+              setTab(selected);
+              setView({ kind: "list" });
+            }}
+            onQuery={setQuery}
+          />
         </>
       }
     >
       <div ref={bodyRef} className="connectors-body" {...tabPanelProps(idBase, tab)}>
-        {body}
+        <ConnectorContent
+          client={client}
+          environment={environment}
+          view={view}
+          tab={tab}
+          query={query}
+          category={category}
+          setCategory={setCategory}
+          setView={setView}
+          setTab={setTab}
+          saved={saved}
+          inventory={inventory}
+          actions={actions}
+          onManagePlugins={onManagePlugins}
+        />
       </div>
     </Dialog>
+  );
+}
+
+function ConnectorToolbar({ tab, query, idBase, installedCount, onTab, onQuery }: {
+  tab: Tab;
+  query: string;
+  idBase: string;
+  installedCount: number | null;
+  onTab: (tab: Tab) => void;
+  onQuery: (query: string) => void;
+}) {
+  return (
+    <div className="connectors-toolbar">
+      <Tabs
+        label="Connector views"
+        idBase={idBase}
+        value={tab}
+        onChange={(id) => onTab(id as Tab)}
+        items={[
+          { id: "installed", label: "Installed", badge: installedCount ?? undefined },
+          { id: "browse", label: "Browse" },
+          { id: "agents", label: "Agents" },
+        ]}
+      />
+      <label className="search-field">
+        <Search aria-hidden="true" />
+        <input
+          type="search"
+          placeholder={tab === "browse" ? "Search the directory" : tab === "agents" ? "Search agent files" : "Search installed"}
+          value={query}
+          onChange={(event) => onQuery(event.target.value)}
+          aria-label="Search connectors"
+          autoFocus
+        />
+      </label>
+    </div>
   );
 }

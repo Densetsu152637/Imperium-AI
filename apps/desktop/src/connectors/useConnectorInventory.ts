@@ -1,0 +1,159 @@
+import { useCallback, useEffect, useState } from "react";
+import type { ConfigSetResult, McpCatalogResult, McpListResult, McpLoginResult, McpLogoutResult, McpRemoveResult, McpSaveResult, McpServerInfo, McpStatus, PluginInfo } from "@imperium/protocol";
+import type { DaemonClient } from "@imperium/client";
+import { readConnectorInventory, userCaller } from "../daemon/userCall";
+import { openExternal } from "../shared/openExternal";
+import { message } from "./common";
+import { inventoryRequests } from "./inventory";
+
+export function useConnectorInventory(client: DaemonClient | null) {
+  const [inventory, setInventory] = useState<{ client: DaemonClient; value: McpListResult } | null>(null);
+  const [requests] = useState(inventoryRequests);
+  const installed = inventory && inventory.client === client ? inventory.value : null;
+  const setInstalled = (update: (current: McpListResult | null) => McpListResult | null) =>
+    setInventory((current) => {
+      if (!current || current.client !== client) return current;
+      const value = update(current.value);
+      return value ? { client: current.client, value } : null;
+    });
+  const [catalog, setCatalog] = useState<McpCatalogResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    if (!client) return;
+    await requests.refresh(
+      () => readConnectorInventory(client),
+      (value) => setInventory({ client, value }),
+      (failure) => setError(message(failure)),
+    );
+  }, [client, requests]);
+
+  useEffect(() => {
+    if (!client) return;
+    let active = true;
+    void refresh();
+    client.call<McpCatalogResult>("mcp.catalog").then(
+      (value) => { if (active) setCatalog(value); },
+      (failure: unknown) => { if (active) setError(message(failure)); },
+    );
+    return () => {
+      active = false;
+      requests.retire();
+    };
+  }, [client, refresh, requests]);
+
+  // While a sign-in waits for the browser, look again every couple of seconds.
+  const signingIn = installed?.servers.some((s) => s.status.sign_in === "signing_in") ?? false;
+  useEffect(() => {
+    if (!signingIn) return;
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => window.clearInterval(timer);
+  }, [signingIn, refresh]);
+
+  return { installed, setInstalled, catalog, error, setError, refresh };
+}
+
+type Inventory = ReturnType<typeof useConnectorInventory>;
+export function useConnectorActions(
+  client: DaemonClient | null,
+  { installed, refresh, setError, setInstalled }: Inventory,
+) {
+  const [testing, setTesting] = useState<Set<string>>(new Set());
+  const [restartNeeded, setRestartNeeded] = useState(false);
+  // The address of a sign-in under way, kept on screen so it can be reopened or copied.
+  const [signInAddress, setSignInAddress] = useState<{ name: string; url: string } | null>(null);
+
+  const replaceServer = (server: McpServerInfo) =>
+    setInstalled((current) =>
+      current && {
+        ...current,
+        servers: [...current.servers.filter((s) => s.name !== server.name), server].sort((a, b) => a.name.localeCompare(b.name)),
+      },
+    );
+
+  const test = async (name: string) => {
+    if (!client) return;
+    setTesting((all) => new Set(all).add(name));
+    try {
+      const status = await userCaller.call<McpStatus>("mcp.test", { name });
+      setInstalled(
+        (current) =>
+          current && { ...current, servers: current.servers.map((s) => (s.name === name ? { ...s, status } : s)) },
+      );
+    } catch (failure) {
+      setError(message(failure));
+    } finally {
+      setTesting((all) => {
+        const next = new Set(all);
+        next.delete(name);
+        return next;
+      });
+    }
+  };
+
+  /** Starts an OAuth sign-in and opens the address in the user's own browser. */
+  const signIn = async (name: string) => {
+    if (!client) return;
+    try {
+      const { authorization_url } = await userCaller.call<McpLoginResult>("mcp.login", { name });
+      setSignInAddress({ name, url: authorization_url });
+      await refresh();
+      await openExternal(authorization_url);
+    } catch (failure) {
+      setError(message(failure));
+    }
+  };
+
+  const signOut = async (name: string) => {
+    if (!client) return;
+    try {
+      await userCaller.call<McpLogoutResult>("mcp.logout", { name });
+      setSignInAddress((current) => (current?.name === name ? null : current));
+      await refresh();
+    } catch (failure) {
+      setError(message(failure));
+    }
+  };
+
+  const setEnabled = async (name: string, enabled: boolean) => {
+    if (!client) return;
+    try {
+      replaceServer((await userCaller.call<McpSaveResult>("mcp.set_enabled", { name, enabled })).server);
+    } catch (failure) {
+      setError(message(failure));
+    }
+  };
+
+  const remove = async (name: string, forgetSecrets: boolean) => {
+    if (!client) return;
+    try {
+      await userCaller.call<McpRemoveResult>("mcp.remove", { name, forget_secrets: forgetSecrets });
+      setInstalled((current) => current && { ...current, servers: current.servers.filter((s) => s.name !== name) });
+    } catch (failure) {
+      setError(message(failure));
+    }
+  };
+
+  const setPluginEnabled = async (plugin: PluginInfo, enabled: boolean) => {
+    if (!client || !installed) return;
+    const disabled = installed.plugins.filter((p) => (p.name === plugin.name ? !enabled : !p.enabled)).map((p) => p.name);
+    try {
+      const result = await userCaller.call<ConfigSetResult>("config.set", {
+        key: "extensions.disabled_plugins",
+        value: disabled.length > 0 ? disabled : null,
+      });
+      if (result.restart) setRestartNeeded(true);
+      setInstalled(
+        (current) =>
+          current && { ...current, plugins: current.plugins.map((p) => (p.name === plugin.name ? { ...p, enabled } : p)) },
+      );
+    } catch (failure) {
+      setError(message(failure));
+    }
+  };
+
+  return {
+    replaceServer, test, testing, signIn, signOut, signInAddress,
+    setSignInAddress, setEnabled, remove, setPluginEnabled, restartNeeded,
+  };
+}
