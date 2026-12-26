@@ -86,6 +86,21 @@ function fitRestingEdge(body: HTMLElement): void {
   else body.style.removeProperty(TRIM);
 }
 
+/** Keep the body visible in its outer rail when starting to scroll expands its viewport. */
+function releaseRestingEdge(body: HTMLElement, rail: HTMLElement): void {
+  if (!body.style.getPropertyValue(TRIM)) return;
+  const wasTrimmed = Number.parseFloat(getComputedStyle(body).marginBottom) > 0;
+  body.style.removeProperty(TRIM);
+  if (!wasTrimmed) return;
+
+  const { top, bottom } = body.getBoundingClientRect();
+  const railTop = rail.getBoundingClientRect().top + rail.clientTop;
+  const railBottom = railTop + rail.clientHeight;
+  if (top >= railTop && top < railBottom && bottom > railBottom) {
+    rail.scrollTop += Math.min(bottom - railBottom, top - railTop);
+  }
+}
+
 /**
  * Fit a rail body's resting scroll viewport around complete lines and controls. Updates after
  * column or content size changes, and releases the trim when the body scrolls from the top.
@@ -94,13 +109,14 @@ export function useRestingPanelEdge(ref: RefObject<HTMLDivElement | null>, enabl
   useEffect(() => {
     const body = ref.current;
     const panel = body?.parentElement;
-    if (!enabled || !body || !panel?.closest(".split-column.rail")) return;
+    const rail = panel?.closest<HTMLElement>(".split-column.rail");
+    if (!enabled || !body || !panel || !rail) return;
     let frame = 0;
     const schedule = () => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        if (body.scrollTop > 1) body.style.removeProperty(TRIM);
+        if (body.scrollTop > 1) releaseRestingEdge(body, rail);
         else fitRestingEdge(body);
       });
     };

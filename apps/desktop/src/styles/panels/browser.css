@@ -90,6 +90,11 @@
   flex-basis: 0;
 }
 
+/* Validation can quote an address without word breaks. Keep it within the scrolling body. */
+.preview > .notice-box {
+  overflow-wrap: anywhere;
+}
+
 @container (max-width: 22rem) {
   .browser-address {
     flex-basis: 100%;

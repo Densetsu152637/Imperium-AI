@@ -247,7 +247,32 @@ test("an error beside an empty state is never left out: the body scrolls to it",
   await alert.scrollIntoViewIfNeeded();
   // Most of it at once: the notice can be a little taller than a stacked panel's body, which then scrolls over it.
   await expect(alert).toBeInViewport({ ratio: 0.8 });
+  await expect.poll(() => body.evaluate((element) => {
+    const rail = element.closest(".rail")!;
+    const railBottom = rail.getBoundingClientRect().top + rail.clientTop + rail.clientHeight;
+    return element.getBoundingClientRect().bottom - railBottom;
+  })).toBeLessThanOrEqual(1);
   expect(await body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+});
+
+test("Preview wraps a long invalid address in its alert", async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 700 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  const invalid = `invalid-${"x".repeat(180)}`;
+  await address.fill(invalid);
+  await address.press("Enter");
+  const alert = preview.getByRole("alert");
+  await expect(alert).toContainText(`${invalid} is not a URL. Try http://localhost:5173.`);
+  const message = alert.getByText(/is not a URL/);
+  await expect.poll(() => message.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const bounds = element.getBoundingClientRect();
+    const lines = Array.from(range.getClientRects());
+    return lines.length > 1 && lines.every((line) => line.left >= bounds.left - 1 && line.right <= bounds.right + 1);
+  })).toBe(true);
 });
 
 test("populated panels expose whole content at every window size", async ({ page, daemon }) => {

@@ -28,6 +28,7 @@ Edge and error branches
 | 3 | Agent mid-action | Takeover waits or interrupts at the next safe point (record) |
 | 5 | Invalid or blocked URL | Inline message; page unchanged |
 | 8 | Port closed | Panel shows a load error with Reload |
+| 8 | Invalid address in a crowded rail | The error wraps within Preview. Scroll the body to read it. The rail keeps the expanded body in view. |
 | 9 | Unsafe HTML in Markdown | Sanitised; no scripts run |
 | any | Headless browser on | Page is rendered as screenshots or a remote view (record fidelity) |
 
